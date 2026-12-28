@@ -50,6 +50,7 @@ class SandboxResult(BaseModel):
     timeline_steps: list[dict[str, Any]] = Field(default_factory=list)
     inspect_report: dict[str, Any] | None = None
     spec_alignment: dict[str, Any] | None = None
+    topology_summary: dict[str, Any] | None = None
     verify_passed: bool = False
     artifacts: dict[str, str] = Field(default_factory=dict)
     warnings: list[str] = Field(default_factory=list)

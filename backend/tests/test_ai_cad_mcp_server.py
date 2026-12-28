@@ -80,6 +80,7 @@ def test_ai_cad_mcp_handshake_and_tool_list(tmp_path: Path) -> None:
         "get_model",
         "render_views",
         "check_dfm",
+        "query_topology",
     ]
     read_only = {t["name"]: t["annotations"]["readOnlyHint"] for t in tools}
     assert read_only["build_cad_model"] is False
@@ -90,6 +91,7 @@ def test_ai_cad_mcp_handshake_and_tool_list(tmp_path: Path) -> None:
     assert read_only["get_model"] is True
     assert read_only["render_views"] is False
     assert read_only["check_dfm"] is True
+    assert read_only["query_topology"] is True
 
 
 def test_ai_cad_mcp_audit_build_recalc_inspect_and_history(tmp_path: Path) -> None:

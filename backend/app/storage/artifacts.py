@@ -15,6 +15,7 @@ class ArtifactStore:
         "step": "model.step",
         "glb": "model.glb",
         "stl": "model.stl",
+        "topology_map": "topology_map.json",
         "script": "script.py",
         "inspect": "inspect.json",
         "params": "params.json",
@@ -82,7 +83,7 @@ class ArtifactStore:
             "params": str(params_path),
             "inspect": str(inspect_path),
         }
-        for kind in ("step", "glb", "stl"):
+        for kind in ("step", "glb", "stl", "topology_map"):
             src = source_artifacts.get(kind)
             if src and Path(src).exists():
                 dst = vdir / self._KIND_FILENAMES[kind]

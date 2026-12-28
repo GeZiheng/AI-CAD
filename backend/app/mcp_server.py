@@ -278,6 +278,40 @@ TOOLS: list[dict[str, Any]] = [
         },
         "annotations": _READ_ONLY_ANNOTATIONS,
     },
+    {
+        "name": "query_topology",
+        "description": (
+            "Query B-Rep face/edge topology, analytic geometry, host-face inner loops, "
+            "and `made_by` source provenance (step, line, PARAMS) from a built model's "
+            "topology_map.json without invoking the OCCT kernel."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {"type": ["string", "null"], "default": None},
+                "version_id": {"type": ["string", "null"], "default": None},
+                "topology_map_path": {"type": ["string", "null"], "default": None},
+                "element_id": {
+                    "type": ["string", "null"],
+                    "default": None,
+                    "description": "Specific face or edge ID to resolve (e.g. 'F12' or 'E5').",
+                },
+                "step_name": {
+                    "type": ["string", "null"],
+                    "default": None,
+                    "description": "Filter faces/edges produced or touched by a timeline step.",
+                },
+                "surface_type": {
+                    "type": ["string", "null"],
+                    "default": None,
+                    "description": "Filter faces by surface_type (plane, cylinder, cone, etc.).",
+                },
+                "limit": {"type": "integer", "default": 50, "minimum": 1, "maximum": 500},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": _READ_ONLY_ANNOTATIONS,
+    },
 ]
 
 
@@ -290,7 +324,7 @@ def _copy_to_export_dir(
     target_dir = Path(export_dir).resolve()
     target_dir.mkdir(parents=True, exist_ok=True)
     exported: dict[str, str] = {}
-    for kind in ("step", "glb", "stl", "script"):
+    for kind in ("step", "glb", "stl", "topology_map", "script"):
         src = committed_artifacts.get(kind)
         if src and Path(src).exists():
             src_path = Path(src)
@@ -346,6 +380,7 @@ class CADToolService:
             "timeline_steps": result.timeline_steps,
             "inspect_report": result.inspect_report,
             "spec_alignment": result.spec_alignment,
+            "topology_summary": result.topology_summary,
             "verify_passed": result.verify_passed,
             "artifacts": committed_artifacts,
             "exported_files": exported_files,
@@ -689,6 +724,132 @@ class CADToolService:
             res["version_id"] = version_id
         return res
 
+    def query_topology(
+        self,
+        *,
+        session_id: str | None = None,
+        version_id: str | None = None,
+        topology_map_path: str | None = None,
+        element_id: str | None = None,
+        step_name: str | None = None,
+        surface_type: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        has_ver = bool(session_id) or bool(version_id)
+        has_path = bool(topology_map_path)
+        if has_ver == has_path:
+            raise ValueError(
+                "Provide either ('session_id' + 'version_id') or 'topology_map_path'."
+            )
+        if has_ver:
+            if not (session_id and version_id):
+                raise ValueError("Both 'session_id' and 'version_id' are required together.")
+            topo_file = self.artifacts.get_artifact_path(session_id, version_id, "topology_map")
+            if topo_file is None:
+                raise FileNotFoundError(
+                    f"topology_map.json missing for {session_id}/{version_id}"
+                )
+        else:
+            assert topology_map_path is not None
+            topo_file = Path(topology_map_path).resolve()
+            if not topo_file.is_file():
+                raise FileNotFoundError(f"topology_map.json not found: {topo_file}")
+
+        topo = json.loads(topo_file.read_text(encoding="utf-8"))
+        faces_by_id = {f["id"]: f for f in topo.get("faces") or []}
+        edges_by_id = {e["id"]: e for e in topo.get("edges") or []}
+        params_meta = topo.get("params") or {}
+
+        if element_id:
+            target = element_id.strip().upper()
+            if target in faces_by_id:
+                face = faces_by_id[target]
+                made_by = face.get("made_by") or {}
+                related_params = {
+                    k: params_meta[k]
+                    for k in (made_by.get("params_used") or [])
+                    if k in params_meta
+                }
+                enriched_loops = []
+                for loop in face.get("inner_loops") or []:
+                    wall_steps: list[str] = []
+                    for afid in loop.get("adjacent_face_ids") or []:
+                        af = faces_by_id.get(afid)
+                        astep = (af or {}).get("made_by", {}).get("step") if af else None
+                        if astep and astep not in wall_steps:
+                            wall_steps.append(astep)
+                    enriched_loops.append({**loop, "wall_steps": wall_steps})
+                return {
+                    "status": "ok",
+                    "kind": "face",
+                    "element": face,
+                    "made_by": made_by or None,
+                    "related_params": related_params,
+                    "inner_loops": enriched_loops,
+                }
+            if target in edges_by_id:
+                edge = edges_by_id[target]
+                made_by = edge.get("made_by") or {}
+                related_params = {
+                    k: params_meta[k]
+                    for k in (made_by.get("params_used") or [])
+                    if k in params_meta
+                }
+                adj_faces = [
+                    {
+                        "id": fid,
+                        "surface_type": faces_by_id[fid]["surface_type"],
+                        "made_by_step": (faces_by_id[fid].get("made_by") or {}).get("step"),
+                    }
+                    for fid in (edge.get("adjacent_face_ids") or [])
+                    if fid in faces_by_id
+                ]
+                return {
+                    "status": "ok",
+                    "kind": "edge",
+                    "element": edge,
+                    "made_by": made_by or None,
+                    "related_params": related_params,
+                    "adjacent_faces": adj_faces,
+                }
+            raise KeyError(f"Topology element not found: {element_id!r}")
+
+        if step_name or surface_type:
+            matched_faces = []
+            for f in topo.get("faces") or []:
+                mb = f.get("made_by") or {}
+                if (
+                    step_name
+                    and step_name not in (mb.get("modified_by") or [])
+                    and mb.get("step") != step_name
+                ):
+                    continue
+                if surface_type and f.get("surface_type") != surface_type:
+                    continue
+                matched_faces.append(f)
+            matched_edges = []
+            if step_name and not surface_type:
+                for e in topo.get("edges") or []:
+                    mb = e.get("made_by") or {}
+                    if step_name in (mb.get("modified_by") or []) or mb.get("step") == step_name:
+                        matched_edges.append(e)
+            return {
+                "status": "ok",
+                "summary": topo.get("summary"),
+                "matched_face_count": len(matched_faces),
+                "matched_edge_count": len(matched_edges),
+                "faces": matched_faces[:limit],
+                "edges": matched_edges[:limit],
+            }
+
+        return {
+            "status": "ok",
+            "summary": topo.get("summary"),
+            "parts": topo.get("parts"),
+            "steps": topo.get("steps"),
+            "params": params_meta,
+        }
+
 
 def _call_tool(service: CADToolService, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     try:
@@ -708,6 +869,8 @@ def _call_tool(service: CADToolService, name: str, arguments: dict[str, Any]) ->
             data = service.render_views(**arguments)
         elif name == "check_dfm":
             data = service.check_dfm(**arguments)
+        elif name == "query_topology":
+            data = service.query_topology(**arguments)
         else:
             return {
                 "content": [{"type": "text", "text": f"Unknown tool: {name}"}],

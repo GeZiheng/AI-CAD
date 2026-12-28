@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 
 from app.config import Settings
+from app.mcp_server import CADToolService
 from app.mcp_server import main as run_mcp_stdio
 from app.sandbox.executor import SandboxExecutor
 from app.viewer_launcher import ViewerLaunchResult, exit_code_for_result, open_cad_viewer
@@ -104,6 +105,19 @@ def _cmd_check_dfm(args: argparse.Namespace) -> int:
         )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result.get("status") == "ok" else 1
+
+
+def _cmd_query_topology(args: argparse.Namespace) -> int:
+    service = CADToolService(Settings())
+    result = service.query_topology(
+        topology_map_path=args.topology_map,
+        element_id=args.element,
+        step_name=args.step,
+        surface_type=args.surface,
+        limit=args.limit,
+    )
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
 
 
 def _cmd_open_viewer(args: argparse.Namespace) -> int:
@@ -221,6 +235,16 @@ def main() -> int:
         help="Seconds to wait for the browser launcher stub to finish IPC handoff.",
     )
 
+    p_qt = sub.add_parser(
+        "query-topology",
+        help="Query B-Rep face/edge geometry and made_by provenance from topology_map.json.",
+    )
+    p_qt.add_argument("topology_map", help="Path to topology_map.json.")
+    p_qt.add_argument("--element", default=None, help="Element ID to inspect (e.g. F12 or E5).")
+    p_qt.add_argument("--step", default=None, help="Filter by timeline step name.")
+    p_qt.add_argument("--surface", default=None, help="Filter faces by surface_type.")
+    p_qt.add_argument("--limit", type=int, default=50)
+
     sub.add_parser("mcp", help="Run the ai-cad Stdio MCP server.")
 
     args = parser.parse_args()
@@ -232,6 +256,8 @@ def main() -> int:
         return _cmd_render_views(args)
     if args.command == "check-dfm":
         return _cmd_check_dfm(args)
+    if args.command == "query-topology":
+        return _cmd_query_topology(args)
     if args.command == "open-viewer":
         return _cmd_open_viewer(args)
     if args.command == "mcp":

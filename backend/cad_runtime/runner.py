@@ -14,12 +14,14 @@ from typing import Any
 
 from cad_runtime.helpers import FeatureOperationError
 from cad_runtime.inspect_dfm import check_dfm, check_spec_alignment, inspect_shape
+from cad_runtime.provenance import ProvenanceTracker, build_topology_map
 from cad_runtime.render_hlr import render_shape_views
 from cad_runtime.tessellate import (
     export_glb,
     export_step,
     export_stl,
     read_step_with_metadata,
+    unify_and_validate,
 )
 
 
@@ -227,6 +229,9 @@ def execute_script_request(request: dict[str, Any]) -> dict[str, Any]:
             "duration_ms": int((time.perf_counter() - t0) * 1000),
         }
 
+    tracker = ProvenanceTracker(timeline_steps)
+    tracker.wrap_namespace(namespace)
+
     try:
         sig = inspect.signature(build_part)
         if "disabled_steps" in sig.parameters:
@@ -294,11 +299,24 @@ def execute_script_request(request: dict[str, Any]) -> dict[str, Any]:
             }
 
     artifacts: dict[str, str] = {}
+    topology_summary: dict[str, Any] | None = None
     if export_artifacts and output_dir is not None and inspect_report["solid_count"] >= 1:
         output_dir.mkdir(parents=True, exist_ok=True)
+        export_shape = body
         if inspect_report["is_valid"]:
             try:
-                step_info = export_step(body, output_dir / "model.step", schema=step_schema)
+                export_shape, unify_warnings = unify_and_validate(body)
+                warnings.extend(unify_warnings)
+            except Exception as exc:
+                warnings.append(f"unify_failed: {exc}")
+                export_shape = body
+            try:
+                step_info = export_step(
+                    export_shape,
+                    output_dir / "model.step",
+                    schema=step_schema,
+                    already_unified=True,
+                )
                 artifacts["step"] = step_info["path"]
                 warnings.extend(step_info.get("warnings", []))
             except Exception as exc:
@@ -306,14 +324,41 @@ def execute_script_request(request: dict[str, Any]) -> dict[str, Any]:
         else:
             warnings.append("step_export_skipped_invalid_brep")
 
+        topology_map: dict[str, Any] | None = None
         try:
-            glb_info = export_glb(body, output_dir / "model.glb")
+            topology_map = build_topology_map(
+                export_shape,
+                tracker=tracker,
+                timeline_steps=timeline_steps,
+                params_meta=params_meta,
+            )
+            topology_summary = topology_map.get("summary")
+        except Exception as exc:
+            warnings.append(f"topology_map_failed: {exc}")
+
+        try:
+            glb_info = export_glb(
+                export_shape,
+                output_dir / "model.glb",
+                topology_map=topology_map,
+            )
             artifacts["glb"] = glb_info["path"]
         except Exception as exc:
             warnings.append(f"glb_export_failed: {exc}")
 
+        if topology_map is not None:
+            try:
+                topo_path = output_dir / "topology_map.json"
+                topo_path.write_text(
+                    json.dumps(topology_map, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                artifacts["topology_map"] = str(topo_path)
+            except Exception as exc:
+                warnings.append(f"topology_map_write_failed: {exc}")
+
         try:
-            stl_info = export_stl(body, output_dir / "model.stl")
+            stl_info = export_stl(export_shape, output_dir / "model.stl")
             artifacts["stl"] = stl_info["path"]
         except Exception as exc:
             warnings.append(f"stl_export_failed: {exc}")
@@ -401,6 +446,7 @@ def execute_script_request(request: dict[str, Any]) -> dict[str, Any]:
         "inspect_report": inspect_report,
         "spec_alignment": spec_alignment,
         "verify_passed": True,
+        "topology_summary": topology_summary,
         "artifacts": artifacts,
         "warnings": warnings,
         "duration_ms": int((time.perf_counter() - t0) * 1000),

@@ -79,8 +79,8 @@
 │                 ai-cad MCP Server (backend/app/mcp_server.py)           │
 │  [build_cad_model] [recalculate_params] [inspect_step_file]             │
 │  [audit_cad_script] [list_models] [get_model]                           │
-│  [render_views] [check_dfm]                                             │
-│  (M3 扩展: [parse_2d_sketch])                                           │
+│  [render_views] [check_dfm] [query_topology]                            │
+│  (M3 待扩展: [parse_2d_sketch])                                         │
 ├─────────────────────────────────────────────────────────────────────────┤
 │          Sandbox & Persistence Layer (backend/app/sandbox & storage)    │
 │  [AST 安全审计(禁os/禁faces()[i])] [隔离子进程池(超时/防Segfault)]       │
@@ -90,8 +90,8 @@
 │  [helpers.py: safe_fillet/chamfer, 过切孔, 语义选面]                     │
 │  [runner.py: PARAMS 注入, 时间线抽取, verify() 断言, STEP/DFM/渲染调度]  │
 │  [inspect_dfm.py: BRepCheck/水密性/孔系 + 多工艺壁厚/悬垂/CNC/钣金 DFM]   │
-│  [tessellate.py: UnifySameDomain + 导出] [render_hlr.py: OCCT离屏+HLR]   │
-│  (M3 扩展: [provenance.py: made_by 源码溯源 + 保拓扑网格])               │
+│  [tessellate.py: UnifySameDomain + AP242 STEP + 保拓扑 GLB]             │
+│  [render_hlr.py: OCCT离屏+HLR] [provenance.py: made_by 溯源+内环聚合]   │
 ├─────────────────────────────────────────────────────────────────────────┤
 │  On-Demand 3D Viewer (当前 app.cli open-viewer 复用；M3 按需极简视口)   │
 │  [Three.js GLB/B-Rep 拾取] [PARAMS 0-Token 滑块] [Code-as-Timeline]     │
@@ -163,5 +163,17 @@ D:\Projects\AI_CAD\
 | :--- | :--- | :--- | :--- |
 | **M1：核心几何引擎与 `ai-cad` MCP 闭环** | **已完成**（第 1～2 周） | `cad_runtime`（`helpers` / `runner` / `inspect_dfm` / `tessellate`）、AST+子进程沙箱、SQLite 版本仓储、`ai-cad` 6 工具 Stdio MCP Server、`.agents/skills/ai-cad/`、CLI 工具 | 宿主大模型通过 MCP 即可端到端生成 NEMA 17 等工业零件并导出清洗后的 AP214/AP242 STEP、GLB、STL，支持 0-Token `recalculate_params` 与 STEP 隔离体检 |
 | **M2：多视角/HLR 快照与多工艺 DFM 外闭环** | **已完成**（第 3～4 周） | `render_views`（OCCT 原生离屏着色/橙色封口剖切 + `HLRBRep` 虚线隐藏线 2D 工程投影拼图）、`check_dfm`（基于精确 B-Rep 射线与边二面角的通用壁厚、CNC 尖内角/圆角半径/深窄槽与深小孔、FDM 悬垂/底面豁免、钣金等壁厚/折弯半径/孔边距体检）、2 个新 MCP 工具 + `open-viewer` / `viewer_launcher.py`（Windows Job Object 安全的 3D 浏览器预览启动封装，当前静态看图安全复用外部 `cad viewer`） | 宿主大模型在对话中可调用 `render_views` 看图自检并修复悬空/反向/未贯通，按指定工艺运行 `check_dfm` 定位并消除真实可制造性违例，并在导出后稳定自动弹出 3D 预览 |
-| **M3：2D 草图转 CAD、`made_by` 溯源、轻装配体强化与按需极简 3D 预览页** | **进行中**（第 5～8 周；轻装配体强化已完成） | **已完成**：轻装配体强化（`STEPCAFControl_Writer` AP242 保留装配树/零件名/颜色/材料元数据、`inspect_dfm.py` 引擎级 OBB+邻近剪枝+OCCT 多 Solid 两两干涉检查与 `check_dfm(process="assembly")`、`helpers.py` 装配体原语、`references/assemblies.md`）。**待完成**：光栅 Sketch IR + 轻量 Auto-Constrain + HLR 投影比对、DXF/SVG 闭合轮廓工具、`provenance.py`（`made_by` 溯源 + 保拓扑拾取）、按需拉起极简自研 3D 预览页（GLB + 0-Token `PARAMS` 滑块 + 时间线/版本切换 + 点选带上下文回传） | 跑通单视图手绘/DXF 转 3D；中小多实体装配体零干涉自检且带元数据导出 STEP（已达成）；极简本地 3D 预览页可实时拖滑块重算（`<1.5s`）、切换时间线步骤或点选直改参数 |
+| **M3：2D 草图转 CAD、`made_by` 溯源、轻装配体强化与按需极简 3D 预览页** | **进行中**（第 5～8 周；轻装配体强化与 `made_by` 溯源/保拓扑 GLB 已完成） | **已完成**：轻装配体强化（`STEPCAFControl_Writer` AP242 保留装配树/零件名/颜色/材料元数据、`inspect_dfm.py` 引擎级 OBB+邻近剪枝+OCCT 多 Solid 两两干涉检查与 `check_dfm(process="assembly")`、`helpers.py` 装配体原语、`references/assemblies.md`）；`made_by` 源码溯源与保拓扑 GLB（`provenance.py` 分步追踪 + 面/边解析几何与宿主面内环聚合 + `topology_map.json`、`tessellate.py` 保拓扑 glTF 2.0 导出含面三角片与边折线索引区间、`query_topology` MCP 工具与 CLI 命令）。**待完成**：按需拉起极简自研 3D 预览页（GLB + B-Rep 点选拾取 + 0-Token `PARAMS` 滑块 + 时间线/版本切换 + 点选带上下文回传）、光栅 Sketch IR + 轻量 Auto-Constrain + HLR 投影比对、DXF/SVG 闭合轮廓工具 | 跑通单视图手绘/DXF 转 3D；中小多实体装配体零干涉自检且带元数据导出 STEP（已达成）；`made_by` 溯源与保拓扑 GLB 1:1 映射（已达成）；极简本地 3D 预览页可实时拖滑块重算（`<1.5s`）、切换时间线步骤或点选直改参数 |
 | **M4：分级评测基准与打磨发布** | 第 9～10 周 | 构建 20～30 个分级评测集（L1 基础件 / L2 工业结构件 / L3 2D 草图与多轮编辑），与 `earthtojake/text-to-cad` 横向对标调优、插件打包与使用文档 | L1/L2 经自修复后编译与 B-Rep 合法率 `≥ 90%`，关键尺寸误差 `< 0.1mm` |
+
+---
+
+## 五、后续演进规划：独立 CAE 几何前处理工具（Post-v1.0）
+
+为保持职责边界清晰、避免仿真简化与拓扑切分反向污染设计主模型，**CAD 建模**与 **CAE 几何前处理**按工业标准工作流拆分为两个独立工具，以标准 **STEP（AP214 / AP242）** 作为解耦接口：
+
+- **CAD 建模工具（当前 v1.0 主线）**：面向设计与制造意图，装配体严格保持**非共形（Non-conformal）独立实体**、真实装配间隙、零干涉与完整工程细节（倒角/圆角/槽口/标准件），确保 2D 工程图、CAM 刀路与 BOM/PDM 零件独立性不受破坏。
+- **CAE 几何前处理工具（后续独立规划，v2.0+）**：接收本工具导出或任意第三方导入的 STEP 模型，面向有限元（FEA）/ 流体（CFD）/ 热传导网格划分，聚焦三类确定性几何算子：
+  1. **拓扑修复（Topological Healing）**：自动检测并修复 CAD 模型中的碎面（sliver faces）、短边（tiny edges）、未缝合微缝隙与局部自相交（OCCT `ShapeFix_*` / `ShapeUpgrade_*`）。
+  2. **冗余特征清理（Defeaturing）**：按尺寸或几何规则批量抑制/移除对物理场求解影响微弱、但显著恶化网格质量的细节特征（微小倒角/圆角、装饰性螺纹/防滑槽、刻字与非关键小孔，OCCT `BRepAlgoAPI_Defeaturing`）。
+  3. **装配体共形化（Conformalization / 非正则布尔并）**：对需要跨界面共享网格节点的绑定/传热接触域，执行 OCCT 非正则布尔并（`BRepAlgoAPI_BuilderAlgo` / `GeneralFuse` 生成 `CompSolid` 印刻拓扑），在保持各实体/材料域独立的前提下实现接触面共享与边界对齐（同时保留对非线性摩擦/分离接触面维持非共形的策略），直接衔接 Gmsh 等网格器生成高质量共形网格。
