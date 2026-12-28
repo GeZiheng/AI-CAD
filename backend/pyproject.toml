@@ -1,0 +1,30 @@
+[project]
+name = "ai-cad-backend"
+version = "0.1.0"
+description = "Isolated build123d/OCCT geometry runtime, AST sandbox, and MCP server for AI CAD"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "pydantic>=2.9",
+    "pydantic-settings>=2.6",
+    "sqlalchemy>=2.0",
+    "build123d>=0.10.0",
+    "numpy>=2.0,<3.0",
+    "pillow>=10.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.8",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

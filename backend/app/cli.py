@@ -1,0 +1,243 @@
+"""CLI entrypoint for offline script execution, STEP inspection, and MCP stdio serving."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import tempfile
+from pathlib import Path
+
+from app.config import Settings
+from app.mcp_server import main as run_mcp_stdio
+from app.sandbox.executor import SandboxExecutor
+from app.viewer_launcher import ViewerLaunchResult, exit_code_for_result, open_cad_viewer
+
+
+def _parse_param_overrides(raw_pairs: list[str]) -> dict[str, float]:
+    overrides: dict[str, float] = {}
+    for item in raw_pairs:
+        if "=" not in item:
+            raise ValueError(f"Expected --param key=value, got {item!r}")
+        key, raw_val = item.split("=", 1)
+        overrides[key.strip()] = float(raw_val.strip())
+    return overrides
+
+
+def _cmd_run_script(args: argparse.Namespace) -> int:
+    script_path = Path(args.script).resolve()
+    code = script_path.read_text(encoding="utf-8")
+    overrides = _parse_param_overrides(args.param)
+
+    work_dir = Path(args.out).resolve() if args.out else Path(tempfile.mkdtemp(prefix="aicad_cli_"))
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    settings = Settings()
+    sandbox = SandboxExecutor(
+        default_timeout_sec=args.timeout,
+        step_schema=args.schema or settings.step_schema,
+    )
+    result = sandbox.run_script(
+        code,
+        work_dir,
+        params_override=overrides,
+        step_schema=args.schema,
+        export_artifacts=True,
+        enforce_contract=not args.no_contract,
+    )
+    print(json.dumps(result.model_dump(), ensure_ascii=False, indent=2))
+    return 0 if result.status == "ok" else 1
+
+
+def _cmd_inspect_step(args: argparse.Namespace) -> int:
+    settings = Settings()
+    sandbox = SandboxExecutor(default_timeout_sec=settings.sandbox_timeout_sec)
+    with tempfile.TemporaryDirectory(prefix="aicad_inspect_") as tmp:
+        result = sandbox.inspect_step(Path(args.step_path), work_dir=Path(tmp))
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result.get("status") == "ok" else 1
+
+
+def _cmd_render_views(args: argparse.Namespace) -> int:
+    settings = Settings()
+    sandbox = SandboxExecutor(default_timeout_sec=settings.sandbox_timeout_sec)
+    step_path = Path(args.step_path).resolve()
+    out_dir = Path(args.out).resolve() if args.out else step_path.parent / "views"
+    views = [v.strip() for v in args.views.split(",") if v.strip()] if args.views else None
+    section = None
+    if args.section_axis:
+        section = {
+            "axis": args.section_axis,
+            "at": args.section_at,
+            "invert": bool(args.section_invert),
+        }
+    with tempfile.TemporaryDirectory(prefix="aicad_cli_render_") as tmp:
+        result = sandbox.render_views(
+            step_path,
+            out_dir,
+            Path(tmp),
+            views=views,
+            mode=args.mode,
+            section=section,
+            width=args.width,
+            height=args.height,
+        )
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result.get("status") == "ok" else 1
+
+
+def _cmd_check_dfm(args: argparse.Namespace) -> int:
+    settings = Settings()
+    sandbox = SandboxExecutor(default_timeout_sec=settings.sandbox_timeout_sec)
+    options: dict[str, float] = {}
+    if args.min_wall is not None:
+        options["min_wall_mm"] = args.min_wall
+    if args.min_internal_radius is not None:
+        options["min_internal_radius_mm"] = args.min_internal_radius
+    if args.max_overhang is not None:
+        options["max_overhang_deg"] = args.max_overhang
+    with tempfile.TemporaryDirectory(prefix="aicad_cli_dfm_") as tmp:
+        result = sandbox.check_dfm(
+            Path(args.step_path).resolve(),
+            Path(tmp),
+            process=args.process,
+            options=options or None,
+        )
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result.get("status") == "ok" else 1
+
+
+def _cmd_open_viewer(args: argparse.Namespace) -> int:
+    def _emit(res: ViewerLaunchResult) -> None:
+        print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2), flush=True)
+
+    keep_alive: bool | None = None
+    if args.keep_alive_if_new:
+        keep_alive = True
+    elif args.no_keep_alive:
+        keep_alive = False
+
+    result, already_emitted = open_cad_viewer(
+        Path(args.step_path),
+        no_open=args.no_open,
+        agent_mode=args.agent_mode,
+        start_server=False if args.no_start_server else None,
+        keep_alive_if_new=keep_alive,
+        wait_server_sec=args.wait_server,
+        handoff_timeout_sec=args.handoff_timeout,
+        on_emit=_emit,
+    )
+    if not already_emitted:
+        _emit(result)
+    return exit_code_for_result(result)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="python -m app.cli", description="AI CAD Backend CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_run = sub.add_parser("run-script", help="Execute a build123d script in the sandbox.")
+    p_run.add_argument("script", help="Path to Code-as-Timeline Python script.")
+    p_run.add_argument("--out", default=None, help="Output directory for artifacts.")
+    p_run.add_argument("--param", action="append", default=[], help="Parameter override key=val.")
+    p_run.add_argument("--timeout", type=float, default=15.0, help="Sandbox timeout in seconds.")
+    p_run.add_argument("--schema", default="AP242", choices=["AP214", "AP242"])
+    p_run.add_argument("--no-contract", action="store_true", help="Skip Code-as-Timeline check.")
+
+    p_insp = sub.add_parser("inspect-step", help="Inspect a STEP file inside the isolated sandbox.")
+    p_insp.add_argument("step_path", help="Path to .step/.stp file.")
+
+    p_rv = sub.add_parser(
+        "render-views",
+        help="Render multi-view shaded/section/HLR snapshots of a STEP file.",
+    )
+    p_rv.add_argument("step_path", help="Path to .step/.stp file.")
+    p_rv.add_argument("--out", default=None, help="Output directory for PNG snapshots.")
+    p_rv.add_argument(
+        "--views",
+        default=None,
+        help="Comma-separated presets (e.g. iso,front,top,right,section_y).",
+    )
+    p_rv.add_argument("--mode", default="shaded", choices=["shaded", "hlr", "both"])
+    p_rv.add_argument("--section-axis", default=None, choices=["x", "y", "z"])
+    p_rv.add_argument("--section-at", type=float, default=None)
+    p_rv.add_argument("--section-invert", action="store_true")
+    p_rv.add_argument("--width", type=int, default=640)
+    p_rv.add_argument("--height", type=int, default=480)
+
+    p_dfm = sub.add_parser("check-dfm", help="Run exact B-Rep DFM checks on a STEP file.")
+    p_dfm.add_argument("step_path", help="Path to .step/.stp file.")
+    p_dfm.add_argument(
+        "--process",
+        default="general",
+        choices=["general", "cnc", "fdm", "sheet_metal", "assembly"],
+    )
+    p_dfm.add_argument("--min-wall", type=float, default=None)
+    p_dfm.add_argument("--min-internal-radius", type=float, default=None)
+    p_dfm.add_argument("--max-overhang", type=float, default=None)
+
+    p_ov = sub.add_parser(
+        "open-viewer",
+        help="Register a STEP file with cad viewer and safely open it in the local browser.",
+    )
+    p_ov.add_argument("step_path", help="Path to .step/.stp file.")
+    p_ov.add_argument(
+        "--agent-mode",
+        action="store_true",
+        help=(
+            "Safe mode for Agent shells under KILL_ON_JOB_CLOSE: skips doomed detached "
+            "`cad server start` and keeps a cold-launched browser alive when run as a daemon."
+        ),
+    )
+    p_ov.add_argument(
+        "--no-open",
+        action="store_true",
+        help="Register STEP with cad server and print JSON/URL without opening a browser.",
+    )
+    p_ov.add_argument(
+        "--no-start-server",
+        action="store_true",
+        help="Do not auto-run detached `cad server start` if the server is not running.",
+    )
+    p_ov.add_argument(
+        "--keep-alive-if-new",
+        action="store_true",
+        help="Stay alive if the launched browser does not hand off within --handoff-timeout.",
+    )
+    p_ov.add_argument(
+        "--no-keep-alive",
+        action="store_true",
+        help="Exit after --handoff-timeout even in --agent-mode.",
+    )
+    p_ov.add_argument(
+        "--wait-server",
+        type=float,
+        default=0.0,
+        help="Seconds to poll cad server when starting `cad server start --foreground`.",
+    )
+    p_ov.add_argument(
+        "--handoff-timeout",
+        type=float,
+        default=5.0,
+        help="Seconds to wait for the browser launcher stub to finish IPC handoff.",
+    )
+
+    sub.add_parser("mcp", help="Run the ai-cad Stdio MCP server.")
+
+    args = parser.parse_args()
+    if args.command == "run-script":
+        return _cmd_run_script(args)
+    if args.command == "inspect-step":
+        return _cmd_inspect_step(args)
+    if args.command == "render-views":
+        return _cmd_render_views(args)
+    if args.command == "check-dfm":
+        return _cmd_check_dfm(args)
+    if args.command == "open-viewer":
+        return _cmd_open_viewer(args)
+    if args.command == "mcp":
+        return run_mcp_stdio()
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

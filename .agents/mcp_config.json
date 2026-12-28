@@ -1,0 +1,28 @@
+{
+  "mcpServers": {
+    "text-to-cad-ref": {
+      "command": "D:\\Projects\\AI_CAD\\backend\\.venv\\Scripts\\python.exe",
+      "args": [
+        "-u",
+        "D:\\Projects\\AI_CAD\\.agents\\mcp\\text-to-cad-ref\\server.py"
+      ],
+      "env": {
+        "PYTHONUTF8": "1",
+        "REF_REPO_ROOT": "D:\\Projects\\text-to-cad"
+      }
+    },
+    "ai-cad": {
+      "command": "D:\\Projects\\AI_CAD\\backend\\.venv\\Scripts\\python.exe",
+      "args": [
+        "-u",
+        "-m",
+        "app.mcp_server"
+      ],
+      "env": {
+        "PYTHONPATH": "D:\\Projects\\AI_CAD\\backend",
+        "PYTHONUTF8": "1",
+        "AI_CAD_DATA_DIR": "D:\\Projects\\AI_CAD\\backend\\data"
+      }
+    }
+  }
+}
