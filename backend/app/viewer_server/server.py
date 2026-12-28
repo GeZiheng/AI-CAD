@@ -29,6 +29,29 @@ from app.mcp_server import CADToolService
 
 _DEFAULT_DIST_DIR = Path(__file__).resolve().parents[3] / "frontend" / "dist"
 
+# Explicit static asset MIME table so Windows registry overrides (e.g. `.js -> text/plain`)
+# never break ES module loading (`<script type="module">`) in Chromium/Edge/Firefox.
+_STATIC_MIME_TYPES: dict[str, str] = {
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".ico": "image/x-icon",
+    ".wasm": "application/wasm",
+    ".glb": "model/gltf-binary",
+    ".gltf": "model/gltf+json",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+    ".map": "application/json; charset=utf-8",
+}
+
 
 class _SSEBroker:
     """Thread-safe fan-out queue for Server-Sent Events."""
@@ -122,6 +145,7 @@ class _ViewerRequestHandler(BaseHTTPRequestHandler):
         data = file_path.read_bytes()
         ctype = (
             content_type
+            or _STATIC_MIME_TYPES.get(file_path.suffix.lower())
             or mimetypes.guess_type(str(file_path))[0]
             or "application/octet-stream"
         )

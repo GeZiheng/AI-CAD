@@ -40,8 +40,10 @@ def test_viewer_server_api_glb_topology_and_recalculate(tmp_path: Path) -> None:
     vid = built["version_id"]
 
     fake_dist = tmp_path / "dist"
-    fake_dist.mkdir()
+    (fake_dist / "assets").mkdir(parents=True)
     (fake_dist / "index.html").write_text("<html><body>ai-cad-ui</body></html>", encoding="utf-8")
+    (fake_dist / "assets" / "app.js").write_text("export const ok = true;\n", encoding="utf-8")
+    (fake_dist / "assets" / "app.css").write_text("body { margin: 0; }\n", encoding="utf-8")
 
     server = create_viewer_server(
         host="127.0.0.1",
@@ -63,7 +65,16 @@ def test_viewer_server_api_glb_topology_and_recalculate(tmp_path: Path) -> None:
 
         with urllib.request.urlopen(f"{base}/", timeout=10) as resp:
             assert resp.status == 200
+            assert "text/html" in resp.headers.get("Content-Type", "")
             assert "ai-cad-ui" in resp.read().decode("utf-8")
+
+        # 1b. Static JS/CSS MIME types must not fall back to Windows registry text/plain
+        with urllib.request.urlopen(f"{base}/assets/app.js", timeout=10) as resp:
+            assert resp.status == 200
+            assert "application/javascript" in resp.headers.get("Content-Type", "")
+        with urllib.request.urlopen(f"{base}/assets/app.css", timeout=10) as resp:
+            assert resp.status == 200
+            assert "text/css" in resp.headers.get("Content-Type", "")
 
         # 2. Sessions & model metadata
         sessions = _get_json(f"{base}/api/sessions")
