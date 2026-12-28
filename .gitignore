@@ -9,3 +9,5 @@ data/
 *.db
 *.sqlite*
 .idea/
+node_modules/
+frontend/dist/

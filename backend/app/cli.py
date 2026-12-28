@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import tempfile
+import webbrowser
 from pathlib import Path
 
 from app.config import Settings
@@ -12,6 +13,7 @@ from app.mcp_server import CADToolService
 from app.mcp_server import main as run_mcp_stdio
 from app.sandbox.executor import SandboxExecutor
 from app.viewer_launcher import ViewerLaunchResult, exit_code_for_result, open_cad_viewer
+from app.viewer_server import create_viewer_server
 
 
 def _parse_param_overrides(raw_pairs: list[str]) -> dict[str, float]:
@@ -117,6 +119,40 @@ def _cmd_query_topology(args: argparse.Namespace) -> int:
         limit=args.limit,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_viewer_server(args: argparse.Namespace) -> int:
+    server = create_viewer_server(
+        host=args.host,
+        port=args.port,
+        settings=Settings(),
+        initial_session_id=args.session,
+        initial_version_id=args.version,
+    )
+    url = server.base_url
+    if args.session and args.version:
+        url = f"{url}/?session={args.session}&version={args.version}"
+    print(
+        json.dumps(
+            {
+                "status": "listening",
+                "url": url,
+                "host": args.host,
+                "port": server.server_address[1],
+            },
+            ensure_ascii=False,
+        ),
+        flush=True,
+    )
+    if args.open:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
     return 0
 
 
@@ -245,6 +281,16 @@ def main() -> int:
     p_qt.add_argument("--surface", default=None, help="Filter faces by surface_type.")
     p_qt.add_argument("--limit", type=int, default=50)
 
+    p_vs = sub.add_parser(
+        "viewer-server",
+        help="Start the local minimalist ai-cad 3D preview HTTP/SSE server.",
+    )
+    p_vs.add_argument("--host", default="127.0.0.1")
+    p_vs.add_argument("--port", type=int, default=8765)
+    p_vs.add_argument("--session", default=None, help="Initial session_id to open.")
+    p_vs.add_argument("--version", default=None, help="Initial version_id to open.")
+    p_vs.add_argument("--open", action="store_true", help="Open browser after binding.")
+
     sub.add_parser("mcp", help="Run the ai-cad Stdio MCP server.")
 
     args = parser.parse_args()
@@ -258,6 +304,8 @@ def main() -> int:
         return _cmd_check_dfm(args)
     if args.command == "query-topology":
         return _cmd_query_topology(args)
+    if args.command == "viewer-server":
+        return _cmd_viewer_server(args)
     if args.command == "open-viewer":
         return _cmd_open_viewer(args)
     if args.command == "mcp":

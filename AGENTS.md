@@ -19,9 +19,10 @@
 - `.agents/`：项目级 MCP 注册（[mcp_config.json](.agents/mcp_config.json)）、[ai-cad Skill](.agents/skills/ai-cad/SKILL.md) 与只读参考仓服务 [text-to-cad-ref/](.agents/mcp/text-to-cad-ref/README.md)。
 - `docs/`：架构与调研基线文档（[roadmap.md](docs/roadmap.md)、[technical_survey.md](docs/technical_survey.md)）。
 - `backend/`（M1/M2 已落地 + M3 进行中的确定性 CAD MCP 服务与安全几何引擎）：
-  - `app/`：`mcp_server.py`（9 工具 Stdio MCP Server，含 `query_topology`）、`cli.py`（离线执行 / STEP 检查 / 渲染 / DFM / `query-topology` / `open-viewer` / MCP 入口）、`viewer_launcher.py`（Windows Job Object 安全的 3D 浏览器预览启动封装）、`config.py`、`sandbox/`（AST 白名单审计 + 隔离子进程池）、`storage/`（SQLite 版本树 + 本地产物仓储，含 `topology_map.json`）；
+  - `app/`：`mcp_server.py`（9 工具 Stdio MCP Server，含 `query_topology`）、`cli.py`（离线执行 / STEP 检查 / 渲染 / DFM / `query-topology` / `viewer-server` / `open-viewer` / MCP 入口）、`viewer_server/`（极简本地 3D 预览 HTTP/SSE 服务）、`viewer_launcher.py`（Windows Job Object 安全的 3D 浏览器预览启动封装）、`config.py`、`sandbox/`（AST 白名单审计 + 隔离子进程池）、`storage/`（SQLite 版本树 + 本地产物仓储，含 `topology_map.json`）；
   - `cad_helpers.py`（顶层导入别名 `import cad_helpers as ch`）与 `cad_runtime/`（沙箱内纯几何运行时，严禁反向依赖上层服务：`helpers.py`、`runner.py`、`inspect_dfm.py`、`tessellate.py`、`render_hlr.py`、`provenance.py`）；
   - `tests/`：自动化回归测试集。
+- `frontend/`（M3 已落地的极简本地 3D 预览页：`React 19` + `Vite` + `Three.js` + `Zustand` + `Tailwind`，支持 B-Rep 面/边拾取、`made_by` 溯源、宿主面内环、0-Token `PARAMS` 滑块重算、时间线高亮与实时剖切）。
 - 外部输出目录 `D:\Projects\cad_cases\`（仓库外）：按 `ai_cad/`、`text_to_cad/` 归档生成产物，严禁在盲测时读取参考。
 - 完整仓库目录树及 M3～M4 规划模块（`sketch2d/`、`viewer_server/`、`provenance.py`、`frontend/`、`benchmarks/`）以 [docs/roadmap.md](docs/roadmap.md) 为唯一权威基线。
 
