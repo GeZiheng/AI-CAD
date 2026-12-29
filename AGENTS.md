@@ -1,6 +1,6 @@
 # AGENTS.md
 
-本项目是一款面向机械结构件的 **Antigravity MCP + 渐进式 Skill 参数化 AI CAD 工具**（复用宿主大模型 + `build123d` / OpenCascade B-Rep 内核，M3 起按需配合极简轻量本地 3D 预览页；静态 3D 预览可直接复用外部 `cad viewer`）。本文件是开发时的总索引与全局铁律；技术方案与演进细节以 `docs/` 中文档为准，勿在此重复长篇设计论述。
+本项目是一款面向机械结构件的 **Antigravity MCP + 渐进式 Skill 参数化 AI CAD 工具**（复用宿主大模型 + `build123d` / OpenCascade B-Rep 内核，内置极简本地 3D 交互预览页；参考基线 `text-to-cad` 仍各自使用其自带 viewer）。本文件是开发时的总索引与全局铁律；技术方案与演进细节以 `docs/` 中文档为准，勿在此重复长篇设计论述。
 
 ## 1. 项目定位与文档索引
 
@@ -58,11 +58,12 @@
 - **CAD 工具选择强制追问铁律**：当用户在本工作区仅提出 CAD 建模、修改或导出需求而**未明确指定工具**时，**必须先追问用户确认选用哪种方案**再开始建模（仅当用户已明确指定工具时可直接执行）：
   1. **自研 `ai-cad`**（[.agents/skills/ai-cad/SKILL.md](.agents/skills/ai-cad/SKILL.md) + `ai-cad` MCP Server）；
   2. **参考基线 `text-to-cad`**（`.agents/plugins/text-to-cad/skills/cad/SKILL.md` + `cad` CLI）；
-  3. **两者都做并横向对比**：分别按各自规范生成后，定量对比 B-Rep 合法性、包围盒、孔系、体积与导出产物差异。
+  3. **两者都做并横向对比**：**必须并行启动两个完全隔离的独立子 Agent** 各自从零独立建模与自修复，完成后再由主 Agent 定量对比 B-Rep 合法性、结构方案、包围盒、孔系、体积、干涉、耗时与导出产物差异。
 - **盲测隔离与统一输出目录铁律**：
   - **统一输出目录**：无论使用 `ai-cad` 还是 `text-to-cad`，除非用户另行指定输出路径，生成的建模脚本、STEP/GLB/STL 与预览图统一输出至外部目录 `D:\Projects\cad_cases\`（按工具归档为 `D:\Projects\cad_cases\ai_cad\<case_name>\` 与 `D:\Projects\cad_cases\text_to_cad\<case_name>\`），不在本项目仓库内堆积案例产物。
   - **严格盲测禁止参考**：**未经用户明确要求，严禁读取、列出、搜索或参考 `D:\Projects\cad_cases\` 内的任何已有案例**（在执行用户建模需求时亦不得翻阅 `backend/tests/` 中的基线建模脚本作为参考）；该目录仅作为**输出结果目录**，仅当用户明确指定检查、修改或横向对比某个已有案例时方可读取。
-- **生成后自动打开 3D 预览铁律**：每次通过自研 `ai-cad`（或双方案对比）完成建模/修改并成功导出最终 `.step` 文件后，除非用户明确说明不需要预览，**必须自动执行 `uv run python -m app.cli open-viewer "<model.step>" --agent-mode`**（在 `D:\Projects\AI_CAD\backend` 下通过 `run_command(..., IsDaemon=true, WaitMsBeforeAsync=8000)` 运行），以防止 Windows Job Object 的 `KILL_ON_JOB_CLOSE` 在浏览器完成 IPC 接力前或冷启动时误杀浏览器进程。若命令返回退出码 `2`（`status == "server_not_running"`），先通过 `run_command(..., CommandLine="cad server start --foreground", IsDaemon=true, WaitMsBeforeAsync=500)` 在后台驻留启动服务，再重新执行 `uv run python -m app.cli open-viewer "<model.step>" --agent-mode --wait-server 12`（`IsDaemon=true, WaitMsBeforeAsync=10000`）；若未安装 `cad` CLI 或启动失败，则如实提示并保留产物与离线渲染图。无论是否自动弹出窗口，最终回复中都必须提供可点击的 Markdown 链接 `[打开 3D 预览](<url>)`（勿只输出裸 URL）。该步骤仅由 Agent 在建模交付环节执行，不耦合进无状态 MCP 工具内部以免影响自动化测试。
+  - **双方案对比独立子 Agent 隔离**：选择「两者都做并横向对比」时，**严禁主 Agent 在同一上下文中串行建模或向两个方案共享几何设计/坐标/尺寸假设**。主 Agent 须运行时自主委派两个彼此隔离的独立子 Agent（分别对应 `ai-cad` 与 `text-to-cad`）：仅原样透传用户原始需求、各自 Skill 路径与专属输出目录，严禁主 Agent 提前拆解结构或补全未指定尺寸；两个子 Agent 各自独立完成规划、建模、自修复、验证与导出，严禁读取对方产物；待两者全部完成后，再由主 Agent 统一对两套独立产出做定量横向对比与视觉评审。
+- **生成后自动打开自研 3D 预览铁律**：每次通过自研 `ai-cad`（或双方案对比中的 `ai-cad` 部分）完成建模/修改并成功落库后，除非用户明确说明不需要预览，**必须自动执行 `uv run python -m app.cli open-viewer --session "<session_id>" --version "<version_id>" --agent-mode`**（在 `D:\Projects\AI_CAD\backend` 下通过 `run_command(..., IsDaemon=true, WaitMsBeforeAsync=8000)` 运行），打开自研本地 3D 预览页（支持 0-Token `PARAMS` 滑块重算、时间线高亮与 `made_by` 溯源），并防止 Windows Job Object 的 `KILL_ON_JOB_CLOSE` 在浏览器完成 IPC 接力前或冷启动时误杀浏览器进程。若命令返回退出码 `2`（`status == "server_not_running"`），先在 `D:\Projects\AI_CAD\backend` 通过 `run_command(..., CommandLine="uv run python -m app.cli viewer-server --host 127.0.0.1 --port 8765", IsDaemon=true, WaitMsBeforeAsync=500)` 在后台驻留启动本地预览服务，再重新执行 `uv run python -m app.cli open-viewer --session "<session_id>" --version "<version_id>" --agent-mode --wait-server 10`（`IsDaemon=true, WaitMsBeforeAsync=10000`）；若启动失败，则如实提示并保留产物与离线渲染图。无论是否自动弹出窗口，最终回复中都必须提供可点击的 Markdown 链接 `[打开 3D 预览](<url>)`（勿只输出裸 URL）。该步骤仅由 Agent 在建模交付环节执行，不耦合进无状态 MCP 工具内部以免影响自动化测试；若使用 `text-to-cad` 建模，则继续使用 `text-to-cad` 自带的 viewer。
 - **宿主智能 + 渐进式 Skill**：由宿主大模型直接规划、编写并修改建模代码；Core Skill（[SKILL.md](.agents/skills/ai-cad/SKILL.md)）保持精简，工艺红线与 API 范式按需读取 `references/`。
 - **四条反幻觉硬约束**：
   1. 严禁为骗过编译、DFM 检查或装配体干涉硬门禁而静默删除圆角/倒角、私自缩小关键特征或违背用户设计意图；若干涉或冲突源于用户需求本身而无法在不改设计的前提下修复，必须如实报错并展示精确干涉/冲突数据请用户核查设计；
@@ -109,8 +110,9 @@ uv run python -m app.cli check-dfm <model.step> --process cnc
 # 7. 启动 ai-cad Stdio MCP Server（通常由 .agents/mcp_config.json 自动拉起）
 uv run python -m app.cli mcp
 
-# 8. 通过安全封装在本地浏览器中打开导出的 STEP 模型进行 3D 预览（Agent Shell 加 --agent-mode 配合 IsDaemon=true；用户自有终端可直接运行 cad viewer <model.step>）
-uv run python -m app.cli open-viewer <model.step>
-uv run python -m app.cli open-viewer <model.step> --agent-mode
-# 交互终端内手动直开：cad viewer <model.step>
+# 8. 通过安全封装在本地浏览器中打开自研 ai-cad 3D 预览页（Agent Shell 加 --agent-mode 配合 IsDaemon=true；不传 --session/--version 默认打开最新有效版本）
+uv run python -m app.cli open-viewer --session <session_id> --version <version_id>
+uv run python -m app.cli open-viewer --session <session_id> --version <version_id> --agent-mode
+# 单独启动本地 3D 预览服务（可选 --open）
+uv run python -m app.cli viewer-server --host 127.0.0.1 --port 8765 --open
 ```

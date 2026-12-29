@@ -9,6 +9,7 @@ from pathlib import Path
 
 from app.config import Settings
 from app.mcp_server import CADToolService
+from app.viewer_launcher import open_ai_cad_viewer
 from app.viewer_server import create_viewer_server
 from tests.test_provenance_and_glb import BRACKET_SCRIPT
 
@@ -61,6 +62,8 @@ def test_viewer_server_api_glb_topology_and_recalculate(tmp_path: Path) -> None:
         # 1. Health & static index.html
         health = _get_json(f"{base}/api/health")
         assert health["status"] == "ok"
+        assert health["service"] == "ai-cad-viewer"
+        assert isinstance(health["pid"], int) and health["pid"] > 0
         assert health["initial_session_id"] == sid
 
         with urllib.request.urlopen(f"{base}/", timeout=10) as resp:
@@ -114,6 +117,32 @@ def test_viewer_server_api_glb_topology_and_recalculate(tmp_path: Path) -> None:
         new_detail = _get_json(f"{base}/api/models/{sid}/{new_vid}")
         assert new_detail["resolved_params"]["hole_dia"] == 8.0
         assert len(new_detail["session_versions"]) == 2
+
+        # 6. POST /api/notify + open_ai_cad_viewer live probe/notify roundtrip
+        notified = _post_json(
+            f"{base}/api/notify",
+            {"session_id": sid, "version_id": new_vid},
+        )
+        assert notified["status"] == "ok"
+        assert notified["session_id"] == sid
+        assert notified["version_id"] == new_vid
+        assert f"session={sid}" in notified["url"]
+        assert f"version={new_vid}" in notified["url"]
+
+        launch_res, already_emitted = open_ai_cad_viewer(
+            session_id=sid,
+            version_id=new_vid,
+            host="127.0.0.1",
+            port=server.server_address[1],
+            settings=svc.settings,
+            no_open=True,
+            agent_mode=True,
+        )
+        assert already_emitted is False
+        assert launch_res.status == "ok"
+        assert launch_res.session_id == sid
+        assert launch_res.version_id == new_vid
+        assert launch_res.url == f"{base}/?session={sid}&version={new_vid}"
     finally:
         server.shutdown()
         server.server_close()

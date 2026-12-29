@@ -7,6 +7,8 @@ from pathlib import Path
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+_DEFAULT_DATA_DIR = Path(__file__).resolve().parents[1] / "data"
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -15,7 +17,7 @@ class Settings(BaseSettings):
     )
 
     data_dir: Path = Field(
-        default=Path("data"),
+        default=_DEFAULT_DATA_DIR,
         validation_alias=AliasChoices("AI_CAD_DATA_DIR", "DATA_DIR"),
     )
     sandbox_timeout_sec: float = Field(

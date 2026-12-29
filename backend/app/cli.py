@@ -5,14 +5,20 @@ from __future__ import annotations
 import argparse
 import json
 import tempfile
-import webbrowser
+import threading
+import urllib.parse
 from pathlib import Path
 
 from app.config import Settings
 from app.mcp_server import CADToolService
 from app.mcp_server import main as run_mcp_stdio
 from app.sandbox.executor import SandboxExecutor
-from app.viewer_launcher import ViewerLaunchResult, exit_code_for_result, open_cad_viewer
+from app.viewer_launcher import (
+    ViewerLaunchResult,
+    exit_code_for_result,
+    open_ai_cad_viewer,
+    open_url_safely,
+)
 from app.viewer_server import create_viewer_server
 
 
@@ -131,8 +137,13 @@ def _cmd_viewer_server(args: argparse.Namespace) -> int:
         initial_version_id=args.version,
     )
     url = server.base_url
-    if args.session and args.version:
-        url = f"{url}/?session={args.session}&version={args.version}"
+    params: dict[str, str] = {}
+    if args.session:
+        params["session"] = args.session
+    if args.version:
+        params["version"] = args.version
+    if params:
+        url = f"{url}/?{urllib.parse.urlencode(params)}"
     print(
         json.dumps(
             {
@@ -146,7 +157,9 @@ def _cmd_viewer_server(args: argparse.Namespace) -> int:
         flush=True,
     )
     if args.open:
-        webbrowser.open(url)
+        timer = threading.Timer(0.15, open_url_safely, args=(url,))
+        timer.daemon = True
+        timer.start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -166,8 +179,12 @@ def _cmd_open_viewer(args: argparse.Namespace) -> int:
     elif args.no_keep_alive:
         keep_alive = False
 
-    result, already_emitted = open_cad_viewer(
-        Path(args.step_path),
+    result, already_emitted = open_ai_cad_viewer(
+        session_id=args.session,
+        version_id=args.version,
+        host=args.host,
+        port=args.port,
+        settings=Settings(),
         no_open=args.no_open,
         agent_mode=args.agent_mode,
         start_server=False if args.no_start_server else None,
@@ -227,26 +244,37 @@ def main() -> int:
 
     p_ov = sub.add_parser(
         "open-viewer",
-        help="Register a STEP file with cad viewer and safely open it in the local browser.",
+        help="Open an ai-cad model in the local 3D preview page safely in the browser.",
     )
-    p_ov.add_argument("step_path", help="Path to .step/.stp file.")
+    p_ov.add_argument(
+        "--session",
+        default=None,
+        help="Target session_id (defaults to the latest saved session).",
+    )
+    p_ov.add_argument(
+        "--version",
+        default=None,
+        help="Target version_id (defaults to the latest valid version).",
+    )
+    p_ov.add_argument("--host", default="127.0.0.1", help="Local viewer-server host.")
+    p_ov.add_argument("--port", type=int, default=8765, help="Local viewer-server port.")
     p_ov.add_argument(
         "--agent-mode",
         action="store_true",
         help=(
             "Safe mode for Agent shells under KILL_ON_JOB_CLOSE: skips doomed detached "
-            "`cad server start` and keeps a cold-launched browser alive when run as a daemon."
+            "`viewer-server` spawning and keeps a cold-launched browser alive when run as a daemon."
         ),
     )
     p_ov.add_argument(
         "--no-open",
         action="store_true",
-        help="Register STEP with cad server and print JSON/URL without opening a browser.",
+        help="Probe/notify local viewer-server and print JSON/URL without opening a browser.",
     )
     p_ov.add_argument(
         "--no-start-server",
         action="store_true",
-        help="Do not auto-run detached `cad server start` if the server is not running.",
+        help="Do not auto-spawn detached `viewer-server` if the server is not running.",
     )
     p_ov.add_argument(
         "--keep-alive-if-new",
@@ -262,7 +290,7 @@ def main() -> int:
         "--wait-server",
         type=float,
         default=0.0,
-        help="Seconds to poll cad server when starting `cad server start --foreground`.",
+        help="Seconds to poll local viewer-server after starting it as a background daemon.",
     )
     p_ov.add_argument(
         "--handoff-timeout",

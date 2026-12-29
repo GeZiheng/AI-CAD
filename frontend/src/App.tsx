@@ -7,6 +7,7 @@ import { useViewerStore } from "./store/viewerStore";
 
 export default function App() {
   const loadSessions = useViewerStore((s) => s.loadSessions);
+  const refreshSessions = useViewerStore((s) => s.refreshSessions);
   const loadModel = useViewerStore((s) => s.loadModel);
   const loading = useViewerStore((s) => s.loading);
   const error = useViewerStore((s) => s.error);
@@ -20,6 +21,7 @@ export default function App() {
       try {
         const data = JSON.parse((ev as MessageEvent).data);
         const state = useViewerStore.getState();
+        void refreshSessions();
         if (
           data.session_id &&
           data.version_id &&
@@ -32,7 +34,7 @@ export default function App() {
       }
     });
     return () => es.close();
-  }, [loadSessions, loadModel]);
+  }, [loadSessions, refreshSessions, loadModel]);
 
   return (
     <main className="w-screen h-screen relative overflow-hidden bg-[#09090b]">

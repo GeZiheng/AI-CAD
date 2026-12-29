@@ -39,6 +39,7 @@ interface ViewerState {
   toast: string | null;
 
   loadSessions: () => Promise<void>;
+  refreshSessions: () => Promise<void>;
   loadModel: (sessionId: string, versionId: string) => Promise<void>;
   setDraftParam: (key: string, value: number) => void;
   resetDraftParams: () => void;
@@ -121,6 +122,17 @@ export const useViewerStore = create<ViewerState>((set, get) => ({
       }
     } catch (err) {
       set({ loading: false, error: String(err) });
+    }
+  },
+
+  refreshSessions: async () => {
+    try {
+      const resp = await fetch("/api/sessions");
+      if (!resp.ok) return;
+      const data = await resp.json();
+      set({ sessions: data.sessions || [] });
+    } catch {
+      // Ignore transient refresh failures
     }
   },
 
@@ -210,6 +222,7 @@ export const useViewerStore = create<ViewerState>((set, get) => ({
         throw new Error(data.error_message || data.error || `Recalculate failed (${data.status})`);
       }
       await get().loadModel(sessionId, data.version_id);
+      void get().refreshSessions();
       get().showToast(`已重算至新版本 (${data.duration_ms ?? 0} ms)`);
     } catch (err) {
       set({ error: String(err) });

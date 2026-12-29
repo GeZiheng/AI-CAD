@@ -2,7 +2,7 @@
 
 > **文档说明**：基于 [technical_survey.md](./technical_survey.md) 的调研结论及历史外部基线用例（已移出仓库归档至 `D:\Projects\cad_cases\`），本文档明确初版（v1.0）AI CAD 生成工具的技术栈选型、功能边界、系统架构、核心算法设计与分阶段开发排期。
 
-初版产品定位：**面向中小复杂度、规则/参数化机械结构件（支架、法兰、壳体、连接件、治具及轴承等中小轻装配体）的 Antigravity MCP 工具包 + 渐进式 Skill + 按需轻量本地 3D 预览（当前静态 3D 看图通过 `open-viewer` 安全复用外部 `cad viewer`，M3 按需自研极简交互视口）**（形态 A），直接复用宿主大模型作为推理与编程大脑，重点打通 Text-to-CAD、2D 草图转 3D、多轮修改与本地 3D 参数化微调闭环，导出工业级精确 B-Rep / STEP；暂不覆盖复杂自由曲面（高阶 NURBS 外观）、超大型装配体、完整 FEA 仿真及自研几何扩散模型。
+初版产品定位：**面向中小复杂度、规则/参数化机械结构件（支架、法兰、壳体、连接件、治具及轴承等中小轻装配体）的 Antigravity MCP 工具包 + 渐进式 Skill + 自研极简本地 3D 交互预览页（通过 `open-viewer` 与 `viewer-server` 一体化安全拉起；`text-to-cad` 对比基线仍使用其自带 viewer）**（形态 A），直接复用宿主大模型作为推理与编程大脑，重点打通 Text-to-CAD、2D 草图转 3D、多轮修改与本地 3D 参数化微调闭环，导出工业级精确 B-Rep / STEP；暂不覆盖复杂自由曲面（高阶 NURBS 外观）、超大型装配体、完整 FEA 仿真及自研几何扩散模型。
 
 ---
 
@@ -14,7 +14,7 @@
 * **产品形态：Project-Local MCP Server + Skill + 按需极简本地 3D 预览页（无独立聊天壳）**
   * **大脑零冗余**：直接依托 Antigravity 宿主大模型与多模态上下文，不在后端重复维护 `LLMRouter`、API Key 或独立对话界面；
   * **工具确定性**：本地 `ai-cad` Stdio MCP Server 负责 AST 安全审计、隔离子进程编译执行、0-Token 参数重算、STEP 拓扑清洗导出、多视角快照/剖切/HLR 投影与 DFM 体检；
-  * **按需视口辅助（当前通过 `open-viewer` 安全复用 `cad viewer`；M3 按需自研极简页）**：M1/M2 已打通后端内外闭环，静态看图/测量通过 `open-viewer`（`viewer_launcher.py`）安全复用外部 `cad viewer`；M3 再按需补齐极简自研页，仅负责 `ai-cad` 专属的 0-Token `PARAMS` 滑块调参、时间线步进、版本切换与 B-Rep 点选 `made_by` 回传，不重复建设重型文件库或聊天壳。
+  * **自研极简本地 3D 预览页（已落地并与 `open-viewer` 整合）**：通过 `viewer-server`（本地 HTTP/SSE）+ `frontend/` 承载 `ai-cad` 专属的 0-Token `PARAMS` 滑块调参、时间线步进、版本切换、实时剖切与 B-Rep 点选 `made_by` 溯源回传，并由 `open-viewer`（`viewer_launcher.py`）负责端口探活、SSE 热切换与 Windows Job Object 安全开浏览器，不依赖外部 `cad viewer`，也不重复建设重型文件库或聊天壳。
 
 ### 1.2 开发语言与具体技术选型
 
@@ -25,7 +25,7 @@
 | **安全执行沙箱** | **Python** + OS 隔离 | `AST` 静态审计 + 独立 Worker 子进程池（剥离环境变量） | 阻断恶意系统调用与脆弱下标，物理隔离 OCCT C++ Segfault，施加超时与内存限制 |
 | **2D 草图解析层（M3）** | **Python** | `OpenCV` / `Pillow` + `ezdxf` + `svgpathtools` | 光栅草图去噪与透视矫正；DXF/SVG 无损图元解析与闭合轮廓提取、轻量 Auto-Constrain |
 | **离线渲染与工程投影（M2/M3）** | **Python / OCCT** | **OCCT 原生离屏 OpenGL（`V3d` / `OpenGl_GraphicDriver` / `Graphic3d_ClipPlane`）+ OCCT 原生 `HLRBRep` + `Pillow`** | 零 VTK 依赖、原生支持 Windows 离屏渲染，产出带轮廓边与橙色封口剖切的着色多视角拼图及含虚线隐藏线的 2D HLR 工程线框图，供宿主大模型直接在对话中视觉验收 |
-| **按需极简 3D 预览端（M3 按需）** | **TypeScript** + 轻服务 | `React 19` + `Vite` + `Three.js` + `Zustand` + `Tailwind`（本地 HTTP/SSE 拉起） | 仅承载 GLB 预览、0-Token `PARAMS` 滑块、时间线/版本切换与 `made_by` 点选回传（当前静态 3D 看图复用外部 `cad viewer` / `open-viewer`） |
+| **极简本地 3D 预览端（M3 已落地）** | **TypeScript** + 轻服务 | `React 19` + `Vite` + `Three.js` + `Zustand` + `Tailwind`（本地 HTTP/SSE 服务 + `open-viewer` 统一拉起） | 仅承载保拓扑 GLB 预览、0-Token `PARAMS` 滑块、时间线/版本切换、实时剖切与 `made_by` 点选回传 |
 | **持久化与版本库** | — | `SQLite`（SQLAlchemy 2.0）+ 本地产物目录 | 零运维持久化 `session_id` / `version_id` 谱系、`.py` / `.step` / `.glb` / `.stl` 与 `inspect.json` |
 
 ---
@@ -45,7 +45,7 @@
    * **路径 A：单视图光栅草图（手绘拍照 / 截图 PNG・JPG・PDF）**：经预处理与 Sketch IR 提取 + 轻量 Auto-Constrain 规整后，由用户确认缺失厚度/模糊尺寸再建模，并通过 **OCCT HLR 投影图**比对验收。
    * **路径 B：精确矢量文件（DXF / SVG）**：通过 MCP 工具自动提取闭合轮廓并赋予 `Profile_A` / `Profile_B` 编号与坐标摘要，宿主模型据此编排拉伸/切除/旋转特征。
 
-4. **按需极简 3D 预览页交互（M3 按需；当前静态看图复用外部 `cad viewer` / `open-viewer`）**
+4. **自研极简 3D 预览页交互（M3 已落地，由 `open-viewer` 自动拉起）**
    * **0-Token 滑块调参 & 时间线步进**：在本地浏览器预览页拖动 `PARAMS` 滑块或点击 `Code-as-Timeline` 步骤条秒级重算 3D 模型。
    * **B-Rep 拾取与 `made_by` 源码溯源（M3）**：点选 3D 面/边直接反查绑定 `PARAMS` 原地改参，或一键复制/回传包含 `made_by` 上下文、几何事实与宿主面内环聚合信息的精准局部编辑请求给宿主模型。
 
@@ -93,7 +93,7 @@
 │  [tessellate.py: UnifySameDomain + AP242 STEP + 保拓扑 GLB]             │
 │  [render_hlr.py: OCCT离屏+HLR] [provenance.py: made_by 溯源+内环聚合]   │
 ├─────────────────────────────────────────────────────────────────────────┤
-│  On-Demand 3D Viewer (当前 app.cli open-viewer 复用；M3 按需极简视口)   │
+│  Local 3D Viewer (viewer_server + frontend + app.cli open-viewer)       │
 │  [Three.js GLB/B-Rep 拾取] [PARAMS 0-Token 滑块] [Code-as-Timeline]     │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
@@ -107,9 +107,9 @@ D:\Projects\AI_CAD\
 │   └── skills/ai-cad/                # 渐进式 Skill（SKILL.md + references/，含 assemblies.md）
 ├── backend/
 │   ├── app/
-│   │   ├── mcp_server.py             # M1/M2: 8 个确定性 CAD MCP 工具（Stdio JSON-RPC 2.0）
-│   │   ├── cli.py                    # M1/M2: run-script / inspect-step / render-views / check-dfm / open-viewer / mcp
-│   │   ├── viewer_launcher.py        # M2+: Windows Job Object 安全的 3D 浏览器预览启动封装
+│   │   ├── mcp_server.py             # M1/M2/M3: 9 个确定性 CAD MCP 工具（Stdio JSON-RPC 2.0，含 query_topology）
+│   │   ├── cli.py                    # M1/M2/M3: run-script / inspect-step / render-views / check-dfm / query-topology / viewer-server / open-viewer / mcp
+│   │   ├── viewer_launcher.py        # M2/M3: Windows Job Object 安全的本地 ai-cad 3D 预览页探活、SSE 通知与浏览器拉起封装
 │   │   ├── config.py                 # M1: AI_CAD_* 环境配置
 │   │   ├── sandbox/                  # M1: AST 静态审计 + 隔离子进程执行器
 │   │   ├── storage/                  # M1: SQLite 版本树 + ArtifactStore 产物仓储
@@ -163,7 +163,7 @@ D:\Projects\AI_CAD\
 | :--- | :--- | :--- | :--- |
 | **M1：核心几何引擎与 `ai-cad` MCP 闭环** | **已完成**（第 1～2 周） | `cad_runtime`（`helpers` / `runner` / `inspect_dfm` / `tessellate`）、AST+子进程沙箱、SQLite 版本仓储、`ai-cad` 6 工具 Stdio MCP Server、`.agents/skills/ai-cad/`、CLI 工具 | 宿主大模型通过 MCP 即可端到端生成 NEMA 17 等工业零件并导出清洗后的 AP214/AP242 STEP、GLB、STL，支持 0-Token `recalculate_params` 与 STEP 隔离体检 |
 | **M2：多视角/HLR 快照与多工艺 DFM 外闭环** | **已完成**（第 3～4 周） | `render_views`（OCCT 原生离屏着色/橙色封口剖切 + `HLRBRep` 虚线隐藏线 2D 工程投影拼图）、`check_dfm`（基于精确 B-Rep 射线与边二面角的通用壁厚、CNC 尖内角/圆角半径/深窄槽与深小孔、FDM 悬垂/底面豁免、钣金等壁厚/折弯半径/孔边距体检）、2 个新 MCP 工具 + `open-viewer` / `viewer_launcher.py`（Windows Job Object 安全的 3D 浏览器预览启动封装，当前静态看图安全复用外部 `cad viewer`） | 宿主大模型在对话中可调用 `render_views` 看图自检并修复悬空/反向/未贯通，按指定工艺运行 `check_dfm` 定位并消除真实可制造性违例，并在导出后稳定自动弹出 3D 预览 |
-| **M3：2D 草图转 CAD、`made_by` 溯源、轻装配体强化与按需极简 3D 预览页** | **进行中**（第 5～8 周；仅剩 2D 草图转 CAD） | **已完成**：轻装配体强化（`STEPCAFControl_Writer` AP242 保留装配树/零件名/颜色/材料元数据、`inspect_dfm.py` 引擎级 OBB+邻近剪枝+OCCT 多 Solid 两两干涉检查与 `check_dfm(process="assembly")`、`helpers.py` 装配体原语、`references/assemblies.md`）；`made_by` 源码溯源与保拓扑 GLB（`provenance.py` 分步追踪 + 面/边解析几何与宿主面内环聚合 + `topology_map.json`、`tessellate.py` 保拓扑 glTF 2.0 导出、`query_topology` MCP 工具与 CLI）；极简本地 3D 预览页（`backend/app/viewer_server/` HTTP/SSE 服务 + `frontend/` React 19/Three.js 视口，支持 B-Rep 面/边点选高亮、`made_by` 溯源与 Quick Edit 上下文复制、0-Token `PARAMS` 滑块重算、时间线步进与 X/Y/Z 实时剖切）。**待完成**：2D 草图转 CAD（DXF/SVG 闭合轮廓工具 `parse_2d_sketch`、光栅 Sketch IR + 轻量 Auto-Constrain + HLR 投影比对） | 跑通单视图手绘/DXF 转 3D；中小多实体装配体零干涉自检且带元数据导出 STEP（已达成）；`made_by` 溯源与保拓扑 GLB 1:1 映射（已达成）；极简本地 3D 预览页实时拖滑块重算、切换时间线与点选溯源（已达成） |
+| **M3：2D 草图转 CAD、`made_by` 溯源、轻装配体强化与按需极简 3D 预览页** | **进行中**（第 5～8 周；仅剩 2D 草图转 CAD） | **已完成**：轻装配体强化（`STEPCAFControl_Writer` AP242 保留装配树/零件名/颜色/材料元数据、`inspect_dfm.py` 引擎级 OBB+邻近剪枝+OCCT 多 Solid 两两干涉检查与 `check_dfm(process="assembly")`、`helpers.py` 装配体原语、`references/assemblies.md`）；`made_by` 源码溯源与保拓扑 GLB（`provenance.py` 分步追踪 + 面/边解析几何与宿主面内环聚合 + `topology_map.json`、`tessellate.py` 保拓扑 glTF 2.0 导出、`query_topology` MCP 工具与 CLI）；极简本地 3D 预览页（`backend/app/viewer_server/` HTTP/SSE 服务 + `frontend/` React 19/Three.js 视口，已与 `open-viewer` 收口整合，支持端口探活、SSE 实时切换、Windows 防误杀打开、B-Rep 面/边点选高亮、`made_by` 溯源与 Quick Edit 上下文复制、0-Token `PARAMS` 滑块重算、时间线步进与 X/Y/Z 实时剖切）。**待完成**：2D 草图转 CAD（DXF/SVG 闭合轮廓工具 `parse_2d_sketch`、光栅 Sketch IR + 轻量 Auto-Constrain + HLR 投影比对） | 跑通单视图手绘/DXF 转 3D；中小多实体装配体零干涉自检且带元数据导出 STEP（已达成）；`made_by` 溯源与保拓扑 GLB 1:1 映射（已达成）；极简本地 3D 预览页实时拖滑块重算、切换时间线与点选溯源（已达成） |
 | **M4：分级评测基准与打磨发布** | 第 9～10 周 | 构建 20～30 个分级评测集（L1 基础件 / L2 工业结构件 / L3 2D 草图与多轮编辑），与 `earthtojake/text-to-cad` 横向对标调优、插件打包与使用文档 | L1/L2 经自修复后编译与 B-Rep 合法率 `≥ 90%`，关键尺寸误差 `< 0.1mm` |
 
 ---

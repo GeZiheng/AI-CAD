@@ -33,10 +33,10 @@ Build deterministic, parametric mechanical parts (`mm`) using the project's
    - **Only when the user specifies a manufacturing process** (`cnc`, `fdm`, `sheet_metal`), call `check_dfm(process=...)` and fix reported errors honestly (do **not** run process-specific checks or add unrequested draft/reliefs when no process was specified). For multi-part assemblies, you may also call `check_dfm(process="assembly")` or rely on `inspect_report["interference"]` to confirm zero unintended solid overlap.
 6. **Verify exported STEP when needed**:
    - Call `inspect_step_file` on the final `.step` path if downstream roundtrip verification is requested.
-7. **Auto-open 3D preview in browser**:
-   - Once the final verified `.step` file is exported (unless the user explicitly opts out), automatically run `uv run python -m app.cli open-viewer "<exported_step_path>" --agent-mode` from `D:\Projects\AI_CAD\backend` via `run_command(..., IsDaemon=true, WaitMsBeforeAsync=8000)` so Windows Job Object `KILL_ON_JOB_CLOSE` neither kills the browser IPC handoff stub nor kills a cold-launched browser.
-   - If it exits `2` (`status == "server_not_running"`), start `cad server start --foreground` via `run_command(..., IsDaemon=true, WaitMsBeforeAsync=500)` and re-run `uv run python -m app.cli open-viewer "<exported_step_path>" --agent-mode --wait-server 12` (`IsDaemon=true, WaitMsBeforeAsync=10000`).
-   - Always include a clickable Markdown link `[打开 3D 预览](<url>)` in the final reply (never a bare URL). If `cad` CLI is unavailable or opening fails, report the error clearly without invalidating the exported artifacts.
+7. **Auto-open the local `ai-cad` 3D preview page in browser**:
+   - Once the final verified model is built/recalculated and exported (unless the user explicitly opts out), automatically run `uv run python -m app.cli open-viewer --session "<session_id>" --version "<version_id>" --agent-mode` from `D:\Projects\AI_CAD\backend` via `run_command(..., IsDaemon=true, WaitMsBeforeAsync=8000)` so Windows Job Object `KILL_ON_JOB_CLOSE` neither kills the browser IPC handoff stub nor kills a cold-launched browser.
+   - If it exits `2` (`status == "server_not_running"`), start the local preview server via `run_command(..., CommandLine="uv run python -m app.cli viewer-server --host 127.0.0.1 --port 8765", IsDaemon=true, WaitMsBeforeAsync=500)` from `D:\Projects\AI_CAD\backend` and re-run `uv run python -m app.cli open-viewer --session "<session_id>" --version "<version_id>" --agent-mode --wait-server 10` (`IsDaemon=true, WaitMsBeforeAsync=10000`).
+   - Always include a clickable Markdown link `[打开 3D 预览](<url>)` in the final reply (never a bare URL). If starting or opening fails, report the error clearly without invalidating the exported artifacts.
 
 ## Hard Constraints (Anti-Hallucination & Blind-Test Isolation)
 

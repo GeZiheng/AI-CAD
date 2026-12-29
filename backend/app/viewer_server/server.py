@@ -9,6 +9,7 @@ Serves:
   - `/api/models/<session_id>/<version_id>/topology`
   - `/api/models/<session_id>/<version_id>/download/<kind>`
   - `POST /api/models/<session_id>/<version_id>/recalculate`
+  - `POST /api/notify` (push active `session_id`/`version_id` to SSE clients)
   - `/api/events` (SSE live reload stream)
 """
 
@@ -16,6 +17,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import os
 import queue
 import threading
 import urllib.parse
@@ -71,14 +73,17 @@ class _SSEBroker:
             if q in self._clients:
                 self._clients.remove(q)
 
-    def publish(self, event: str, payload: dict[str, Any]) -> None:
+    def publish(self, event: str, payload: dict[str, Any]) -> int:
         msg = f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        delivered = 0
         with self._lock:
             for q in list(self._clients):
                 try:
                     q.put_nowait(msg)
+                    delivered += 1
                 except queue.Full:
                     pass
+        return delivered
 
 
 class ViewerServer(ThreadingHTTPServer):
@@ -176,6 +181,9 @@ class _ViewerRequestHandler(BaseHTTPRequestHandler):
                     {
                         "status": "ok",
                         "service": "ai-cad-viewer",
+                        "pid": os.getpid(),
+                        "port": self.server.server_address[1],
+                        "data_dir": str(self.server.service.artifacts.data_dir),
                         "initial_session_id": self.server.initial_session_id,
                         "initial_version_id": self.server.initial_version_id,
                     },
@@ -264,6 +272,46 @@ class _ViewerRequestHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         parts = [p for p in parsed.path.split("/") if p]
         try:
+            if parsed.path == "/api/notify":
+                content_len = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(content_len) if content_len > 0 else b"{}"
+                body = json.loads(raw.decode("utf-8"))
+                session_id = body.get("session_id")
+                version_id = body.get("version_id")
+                if not isinstance(session_id, str) or not session_id:
+                    raise ValueError("session_id is required")
+                if version_id is not None and not isinstance(version_id, str):
+                    raise ValueError("version_id must be a string when provided")
+                self.server.initial_session_id = session_id
+                self.server.initial_version_id = version_id
+                clients_notified = 0
+                if version_id:
+                    clients_notified = self.server.broker.publish(
+                        "model_updated",
+                        {
+                            "session_id": session_id,
+                            "version_id": version_id,
+                        },
+                    )
+                url = self.server.base_url
+                if session_id and version_id:
+                    qs = urllib.parse.urlencode({"session": session_id, "version": version_id})
+                    url = f"{url}/?{qs}"
+                elif session_id:
+                    qs = urllib.parse.urlencode({"session": session_id})
+                    url = f"{url}/?{qs}"
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "status": "ok",
+                        "session_id": session_id,
+                        "version_id": version_id,
+                        "url": url,
+                        "clients_notified": clients_notified,
+                    },
+                )
+                return
+
             if (
                 len(parts) == 5
                 and parts[0] == "api"
