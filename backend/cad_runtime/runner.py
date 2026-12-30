@@ -12,7 +12,7 @@ import traceback
 from pathlib import Path
 from typing import Any
 
-from cad_runtime.helpers import FeatureOperationError
+from cad_runtime.helpers import FeatureOperationError, set_active_sketch_data
 from cad_runtime.inspect_dfm import check_dfm, check_spec_alignment, inspect_shape
 from cad_runtime.provenance import ProvenanceTracker, build_topology_map
 from cad_runtime.render_hlr import render_shape_views
@@ -151,6 +151,60 @@ def execute_script_request(request: dict[str, Any]) -> dict[str, Any]:
     output_dir = Path(request["output_dir"]).resolve() if request.get("output_dir") else None
     step_schema = str(request.get("step_schema", "AP242"))
     export_artifacts = bool(request.get("export_artifacts", True))
+    sketch_json_path = request.get("sketch_json_path")
+
+    active_sketch: dict[str, Any] | None = None
+    if sketch_json_path:
+        sk_path = Path(str(sketch_json_path)).resolve()
+        if not sk_path.is_file():
+            return {
+                "status": "runtime_error",
+                "failure_stage": "sketch_load",
+                "failing_step": None,
+                "failing_line": None,
+                "error_type": "FileNotFoundError",
+                "error_message": f"Injected sketch JSON not found: {sk_path}",
+                "traceback_excerpt": "",
+                "feature_error": None,
+                "params_meta": {},
+                "resolved_params": {},
+                "timeline_steps": [],
+                "inspect_report": None,
+                "spec_alignment": None,
+                "verify_passed": False,
+                "artifacts": {},
+                "warnings": [],
+                "duration_ms": int((time.perf_counter() - t0) * 1000),
+            }
+        active_sketch = json.loads(sk_path.read_text(encoding="utf-8"))
+
+    set_active_sketch_data(active_sketch)
+    try:
+        return _execute_script_body(
+            script_path=script_path,
+            params_override=params_override,
+            disabled_steps=disabled_steps,
+            design_spec=design_spec,
+            output_dir=output_dir,
+            step_schema=step_schema,
+            export_artifacts=export_artifacts,
+            t0=t0,
+        )
+    finally:
+        set_active_sketch_data(None)
+
+
+def _execute_script_body(
+    *,
+    script_path: Path,
+    params_override: dict[str, Any],
+    disabled_steps: set[str],
+    design_spec: Any,
+    output_dir: Path | None,
+    step_schema: str,
+    export_artifacts: bool,
+    t0: float,
+) -> dict[str, Any]:
 
     source = script_path.read_text(encoding="utf-8")
     timeline_steps = extract_timeline_metadata(source)

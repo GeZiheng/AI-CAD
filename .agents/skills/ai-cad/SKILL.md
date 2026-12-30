@@ -22,8 +22,8 @@ Build deterministic, parametric mechanical parts (`mm`) using the project's
    - Ordered `step_01_*`, `step_02_*`, ... pure functions: **base -> bosses / gussets / ribs -> holes / pockets / slots -> patterns -> chamfers / fillets (last)**.
    - `build_part(params)` dispatcher returning `ch.ensure_single_solid(body)` for single parts, or `ch.make_assembly([...], label=..., check_interference=True)` for multi-part light assemblies (load [references/assemblies.md](references/assemblies.md)). When the assembly is a **moving mechanism** (grippers, leadscrew slides, linkages, hinges, gears, cranks, etc.), attach a real kinematic motion clip via **`ch.attach_animation(asm, name=..., duration=..., tracks=...)`** so the exported GLB and local 3D preview play 60fps motion automatically (and stay linked when `PARAMS` change).
    - `verify(body, params) -> None` asserting expected solid count, `body.is_valid`, positive volume, bounding box dimensions, hole diameters/counts, and (for assemblies) `ch.check_interference(body)["passed"]`.
-3. **Execute & export via `build_cad_model`**:
-   - Pass `code`, `name`, optional `design_spec` (`{overall_bbox_mm, expected_solid_count, expected_holes}`), and `export_dir` (when the user does not specify a path, default to `D:\Projects\cad_cases\ai_cad\<case_name>`).
+3. **Execute & export via `build_cad_model`** (for `.dxf` / `.svg` 2D vector sketches, first call `parse_2d_sketch` and load [references/sketch-to-cad.md](references/sketch-to-cad.md)):
+   - Pass `code`, `name`, optional `sketch_id` (from `parse_2d_sketch` when consuming profiles via `ch.sketch_face` / `ch.sketch_wire`), optional `design_spec` (`{overall_bbox_mm, expected_solid_count, expected_holes}`), and `export_dir` (when the user does not specify a path, default to `D:\Projects\cad_cases\ai_cad\<case_name>`).
    - When modifying an existing part, pass `session_id` + `parent_version_id`; for pure numeric dimension changes, call **`recalculate_params`** directly instead of rewriting code.
 4. **Repair loop discipline (<= 3 inner rounds, anti-regression)**:
    - Inspect `status`, `failure_stage`, `failing_step`, `failing_line`, `feature_error`, `spec_alignment`, and `inspect_report`.
@@ -49,6 +49,7 @@ Build deterministic, parametric mechanical parts (`mm`) using the project's
 ## References (Load Only When Needed)
 
 - `build123d` & `cad_helpers` API quick reference: [references/build123d-and-helpers.md](references/build123d-and-helpers.md)
+- 2D vector sketch (DXF / SVG) to 3D workflow: [references/sketch-to-cad.md](references/sketch-to-cad.md)
 - Light assemblies, fits, AP242 metadata & interference checking: [references/assemblies.md](references/assemblies.md)
 - CNC milling constraints: [references/process-cnc.md](references/process-cnc.md)
 - FDM 3D printing constraints: [references/process-fdm.md](references/process-fdm.md)

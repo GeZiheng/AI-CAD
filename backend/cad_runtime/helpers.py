@@ -894,3 +894,264 @@ def safe_chamfer(
                 f"edges={len(edge_list)}): {exc}"
             ),
         ) from exc
+
+
+# ---------------------------------------------------------------------------
+# Read-only 2D vector sketch injection & exact OCCT Wire / Face constructors
+# ---------------------------------------------------------------------------
+
+_ACTIVE_SKETCH_DATA: dict[str, Any] | None = None
+
+
+def set_active_sketch_data(sketch_data: dict[str, Any] | None) -> None:
+    """Bind parsed 2D vector sketch data in memory before script execution (runner-only)."""
+    global _ACTIVE_SKETCH_DATA
+    _ACTIVE_SKETCH_DATA = sketch_data
+
+
+def _get_active_sketch() -> dict[str, Any]:
+    if _ACTIVE_SKETCH_DATA is None:
+        raise RuntimeError(
+            "No 2D sketch data is loaded in this build. Pass `sketch_id` to `build_cad_model` "
+            "(or `--sketch` in CLI) after calling `parse_2d_sketch`."
+        )
+    return _ACTIVE_SKETCH_DATA
+
+
+def _find_sketch_profile(profile_id: str) -> dict[str, Any]:
+    sketch = _get_active_sketch()
+    for prof in sketch.get("profiles") or []:
+        if prof.get("id") == profile_id:
+            return prof
+    available = [p.get("id") for p in (sketch.get("profiles") or [])]
+    raise KeyError(
+        f"2D sketch profile {profile_id!r} not found. Available profiles: {available}"
+    )
+
+
+def sketch_profile_ids() -> list[str]:
+    """Return all available closed profile IDs in the active 2D vector sketch."""
+    sketch = _get_active_sketch()
+    return [str(p["id"]) for p in (sketch.get("profiles") or [])]
+
+
+def sketch_profile_info(profile_id: str) -> dict[str, Any]:
+    """Return geometric metadata (bbox, area, role, hole_ids, feature) for a sketch profile."""
+    prof = _find_sketch_profile(profile_id)
+    return {
+        "id": prof["id"],
+        "role": prof.get("role"),
+        "depth": prof.get("depth"),
+        "parent_id": prof.get("parent_id"),
+        "child_ids": list(prof.get("child_ids") or []),
+        "hole_ids": list(prof.get("hole_ids") or []),
+        "area_mm2": prof.get("area_mm2"),
+        "perimeter_mm": prof.get("perimeter_mm"),
+        "bbox": {k: list(v) for k, v in (prof.get("bbox") or {}).items()},
+        "layers": list(prof.get("layers") or []),
+        "segment_count": prof.get("segment_count"),
+        "feature": dict(prof.get("feature") or {}),
+    }
+
+
+def _resolve_sketch_plane(plane: str | bd.Plane, offset: float) -> bd.Plane:
+    if isinstance(plane, bd.Plane):
+        base = plane
+    else:
+        key = str(plane).strip().upper()
+        plane_map = {
+            "XY": bd.Plane.XY,
+            "XZ": bd.Plane.XZ,
+            "YZ": bd.Plane.YZ,
+            "YX": bd.Plane.XY.reverse(),
+            "ZX": bd.Plane.XZ.reverse(),
+            "ZY": bd.Plane.YZ.reverse(),
+        }
+        if key not in plane_map:
+            raise ValueError(
+                f"Unsupported sketch plane {plane!r}; use 'XY', 'XZ', 'YZ', or a build123d.Plane."
+            )
+        base = plane_map[key]
+    return base.offset(float(offset)) if abs(float(offset)) > 1e-9 else base
+
+
+def _transform_2d(
+    pt: list[float] | tuple[float, float],
+    *,
+    origin: tuple[float, float],
+    scale: float,
+    center: tuple[float, float],
+) -> tuple[float, float]:
+    return (
+        (float(pt[0]) - origin[0]) * scale + center[0],
+        (float(pt[1]) - origin[1]) * scale + center[1],
+    )
+
+
+def _segment_to_occt_edge_xy(
+    seg: dict[str, Any],
+    *,
+    origin: tuple[float, float],
+    scale: float,
+    center: tuple[float, float],
+) -> bd.Edge:
+    stype = seg["type"]
+    if stype == "line":
+        p1 = _transform_2d(seg["start"], origin=origin, scale=scale, center=center)
+        p2 = _transform_2d(seg["end"], origin=origin, scale=scale, center=center)
+        return bd.Edge.make_line((p1[0], p1[1], 0.0), (p2[0], p2[1], 0.0))
+
+    if stype == "arc":
+        p1 = _transform_2d(seg["start"], origin=origin, scale=scale, center=center)
+        pm = _transform_2d(seg["mid"], origin=origin, scale=scale, center=center)
+        p2 = _transform_2d(seg["end"], origin=origin, scale=scale, center=center)
+        return bd.Edge.make_three_point_arc(
+            (p1[0], p1[1], 0.0),
+            (pm[0], pm[1], 0.0),
+            (p2[0], p2[1], 0.0),
+        )
+
+    if stype == "circle":
+        c = _transform_2d(seg["center"], origin=origin, scale=scale, center=center)
+        r = abs(float(seg["radius"]) * scale)
+        return bd.Edge.make_circle(radius=r, plane=bd.Plane.XY.shift_origin((c[0], c[1], 0.0)))
+
+    if stype == "ellipse":
+        c = _transform_2d(seg["center"], origin=origin, scale=scale, center=center)
+        rx = abs(float(seg["major_radius"]) * scale)
+        ry = abs(float(seg["minor_radius"]) * scale)
+        rot = float(seg.get("rotation_deg", 0.0))
+        e_plane = bd.Plane.XY.shift_origin((c[0], c[1], 0.0)).rotated((0.0, 0.0, rot))
+        return bd.Edge.make_ellipse(x_radius=rx, y_radius=ry, plane=e_plane)
+
+    if stype == "elliptical_arc":
+        c = _transform_2d(seg["center"], origin=origin, scale=scale, center=center)
+        rx = abs(float(seg["major_radius"]) * scale)
+        ry = abs(float(seg["minor_radius"]) * scale)
+        rot = float(seg.get("rotation_deg", 0.0))
+        a0 = float(seg["start_angle_deg"])
+        a1 = float(seg["end_angle_deg"])
+        ccw = bool(seg.get("ccw", True))
+        e_plane = bd.Plane.XY.shift_origin((c[0], c[1], 0.0)).rotated((0.0, 0.0, rot))
+        direction = (
+            bd.AngularDirection.COUNTER_CLOCKWISE
+            if ccw
+            else bd.AngularDirection.CLOCKWISE
+        )
+        return bd.Edge.make_ellipse(
+            x_radius=rx,
+            y_radius=ry,
+            plane=e_plane,
+            start_angle=a0,
+            end_angle=a1,
+            angular_direction=direction,
+        )
+
+    if stype == "bezier":
+        pts = [
+            (*_transform_2d(p, origin=origin, scale=scale, center=center), 0.0)
+            for p in seg["control_points"]
+        ]
+        return bd.Edge.make_bezier(*pts)
+
+    if stype == "spline":
+        raw_pts = seg.get("points") or seg.get("control_points") or []
+        pts = [
+            (*_transform_2d(p, origin=origin, scale=scale, center=center), 0.0)
+            for p in raw_pts
+        ]
+        closed = bool(seg.get("closed", False))
+        if closed and len(pts) >= 2:
+            if math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) < 1e-6:
+                pts = pts[:-1]
+        return bd.Edge.make_spline(pts, periodic=closed)
+
+    raise ValueError(f"Unsupported 2D sketch segment type: {stype!r}")
+
+
+def _build_wire_xy(
+    profile_id: str,
+    *,
+    origin: tuple[float, float],
+    scale: float,
+    center: tuple[float, float],
+) -> bd.Wire:
+    prof = _find_sketch_profile(profile_id)
+    segs = prof.get("segments") or []
+    if not segs:
+        raise ValueError(f"Profile {profile_id!r} contains no curve segments.")
+    edges = [
+        _segment_to_occt_edge_xy(seg, origin=origin, scale=scale, center=center)
+        for seg in segs
+    ]
+    if len(edges) == 1:
+        wire = bd.Wire(edges)
+    else:
+        combined = bd.Wire.combine(edges, tol=1e-2)
+        if len(combined) == 1:
+            wire = combined[0]
+        else:
+            wire = bd.Wire(edges)
+    if not wire.is_closed:
+        raise ValueError(
+            f"Constructed OCCT wire for sketch profile {profile_id!r} is not closed."
+        )
+    return wire
+
+
+def sketch_wire(
+    profile_id: str,
+    *,
+    plane: str | bd.Plane = "XY",
+    offset: float = 0.0,
+    scale: float = 1.0,
+    center: tuple[float, float] = (0.0, 0.0),
+    origin: tuple[float, float] | None = None,
+) -> bd.Wire:
+    """Build an exact OCCT closed Wire from an injected 2D vector sketch profile."""
+    if scale <= 0:
+        raise ValueError(f"scale must be > 0, got {scale}")
+    orig = (float(origin[0]), float(origin[1])) if origin is not None else (0.0, 0.0)
+    ctr = (float(center[0]), float(center[1]))
+    wire_xy = _build_wire_xy(profile_id, origin=orig, scale=float(scale), center=ctr)
+    target_plane = _resolve_sketch_plane(plane, offset)
+    return wire_xy.moved(target_plane.location)
+
+
+def sketch_face(
+    profile_id: str,
+    *,
+    holes: list[str] | None = None,
+    auto_holes: bool = True,
+    plane: str | bd.Plane = "XY",
+    offset: float = 0.0,
+    scale: float = 1.0,
+    center: tuple[float, float] = (0.0, 0.0),
+    origin: tuple[float, float] | None = None,
+) -> bd.Face:
+    """Build an exact planar OCCT Face (with optional inner holes) from a 2D sketch profile."""
+    if scale <= 0:
+        raise ValueError(f"scale must be > 0, got {scale}")
+    orig = (float(origin[0]), float(origin[1])) if origin is not None else (0.0, 0.0)
+    ctr = (float(center[0]), float(center[1]))
+    prof = _find_sketch_profile(profile_id)
+    outer_xy = _build_wire_xy(profile_id, origin=orig, scale=float(scale), center=ctr)
+
+    hole_ids = list(holes) if holes is not None else (
+        list(prof.get("hole_ids") or []) if auto_holes else []
+    )
+    inner_xy = [
+        _build_wire_xy(hid, origin=orig, scale=float(scale), center=ctr)
+        for hid in hole_ids
+    ]
+    face_xy = bd.Face(outer_xy, inner_xy) if inner_xy else bd.Face(outer_xy)
+    if face_xy.normal_at().Z < 0:
+        face_xy = -face_xy
+    target_plane = _resolve_sketch_plane(plane, offset)
+    face = face_xy.moved(target_plane.location)
+    if not face.is_valid:
+        raise ValueError(
+            f"Constructed OCCT face for sketch profile {profile_id!r} (holes={hole_ids}) "
+            "failed BRep validity check."
+        )
+    return face

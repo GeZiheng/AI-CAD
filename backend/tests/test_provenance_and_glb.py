@@ -450,3 +450,51 @@ def test_animated_assembly_glb_export(tmp_path: Path) -> None:
     assert topo["summary"]["mapped_face_ratio"] == 1.0
     assert topo["summary"]["part_count"] == 3
 
+
+MINIATURE_RING_SCRIPT = '''
+import build123d as bd
+
+PARAMS = {
+    "od": {"default": 3.175, "min": 1.0, "max": 10.0, "unit": "mm"},
+    "id": {"default": 1.016, "min": 0.5, "max": 5.0, "unit": "mm"},
+    "h": {"default": 1.1906, "min": 0.5, "max": 5.0, "unit": "mm"},
+}
+
+
+def step_01_ring(params):
+    outer = bd.Cylinder(params["od"] / 2.0, params["h"])
+    inner = bd.Cylinder(params["id"] / 2.0, params["h"] + 0.4)
+    return outer - inner
+
+
+def build_part(params, disabled_steps=None):
+    return step_01_ring(params)
+
+
+def verify(body, params):
+    assert len(body.solids()) == 1
+'''
+
+
+def test_miniature_curved_edges_use_adaptive_high_resolution_polylines(tmp_path: Path) -> None:
+    """Small circular parts (~3 mm OD, ~1 mm bore) must keep smooth circular edge polylines."""
+    svc = CADToolService(Settings(data_dir=tmp_path / "data"))
+    res = svc.build_cad_model(code=MINIATURE_RING_SCRIPT, name="mini_ring")
+    assert res["status"] == "ok", res
+
+    gltf, _ = _parse_glb(Path(res["artifacts"]["glb"]))
+    edge_meshes = [
+        m
+        for m in gltf["meshes"]
+        if m.get("extras", {}).get("ai_cad", {}).get("kind") == "part_edges"
+    ]
+    assert len(edge_meshes) == 1
+    edge_ranges = edge_meshes[0]["extras"]["ai_cad"]["edge_ranges"]
+    feature_segment_counts = [
+        vcount // 2 for _, _, vcount, cls in edge_ranges if cls != "seam" and vcount > 0
+    ]
+    # 4 circular feature edges (2 outer + 2 inner bore), each finely discretized (>= 48 segments)
+    assert len(feature_segment_counts) == 4
+    assert min(feature_segment_counts) >= 48
+
+

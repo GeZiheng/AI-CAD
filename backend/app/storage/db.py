@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, Field
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, create_engine
+from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, create_engine, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 
@@ -40,6 +40,7 @@ class VersionRow(Base):
     status: Mapped[str] = mapped_column(String(32), default="ok")
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     script_path: Mapped[str] = mapped_column(Text, default="")
+    sketch_id: Mapped[str | None] = mapped_column(String(64), nullable=True, default=None)
     design_spec_json: Mapped[str] = mapped_column(Text, default="{}")
     params_meta_json: Mapped[str] = mapped_column(Text, default="{}")
     resolved_params_json: Mapped[str] = mapped_column(Text, default="{}")
@@ -61,6 +62,7 @@ class VersionInfo(BaseModel):
     status: str
     error_message: str | None = None
     script_path: str = ""
+    sketch_id: str | None = None
     design_spec: dict[str, Any] = Field(default_factory=dict)
     params_meta: dict[str, dict[str, Any]] = Field(default_factory=dict)
     resolved_params: dict[str, float | int] = Field(default_factory=dict)
@@ -97,6 +99,7 @@ def _row_to_version(row: VersionRow) -> VersionInfo:
         status=row.status,
         error_message=row.error_message,
         script_path=row.script_path,
+        sketch_id=row.sketch_id,
         design_spec=_loads(row.design_spec_json, {}),
         params_meta=_loads(row.params_meta_json, {}),
         resolved_params=_loads(row.resolved_params_json, {}),
@@ -120,7 +123,17 @@ class SessionRepository:
             connect_args={"check_same_thread": False},
         )
         Base.metadata.create_all(self.engine)
+        self._ensure_migrations()
         self._session_factory = sessionmaker(bind=self.engine, expire_on_commit=False)
+
+    def _ensure_migrations(self) -> None:
+        with self.engine.begin() as conn:
+            cols = {
+                row[1]
+                for row in conn.execute(text("PRAGMA table_info(versions)")).fetchall()
+            }
+            if "sketch_id" not in cols:
+                conn.execute(text("ALTER TABLE versions ADD COLUMN sketch_id VARCHAR(64)"))
 
     def _db(self) -> Session:
         return self._session_factory()
@@ -195,6 +208,7 @@ class SessionRepository:
         status: str,
         error_message: str | None,
         script_path: str,
+        sketch_id: str | None = None,
         design_spec: dict[str, Any],
         params_meta: dict[str, dict[str, Any]],
         resolved_params: dict[str, float | int],
@@ -222,6 +236,7 @@ class SessionRepository:
                 status=status,
                 error_message=error_message,
                 script_path=script_path,
+                sketch_id=sketch_id,
                 design_spec_json=json.dumps(design_spec, ensure_ascii=False),
                 params_meta_json=json.dumps(params_meta, ensure_ascii=False),
                 resolved_params_json=json.dumps(resolved_params, ensure_ascii=False),

@@ -2,6 +2,9 @@ import { useEffect, useRef } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { LineMaterial } from "three/examples/jsm/lines/LineMaterial.js";
+import { LineSegments2 } from "three/examples/jsm/lines/LineSegments2.js";
+import { LineSegmentsGeometry } from "three/examples/jsm/lines/LineSegmentsGeometry.js";
 import { useViewerStore } from "../store/viewerStore";
 import type { CameraPreset, PickedElement } from "../types";
 
@@ -95,10 +98,10 @@ function buildFaceOverlayGeometry(slices: FaceSlice[]): THREE.BufferGeometry | n
   return overlay;
 }
 
-function buildEdgeOverlayGeometry(slices: EdgeSlice[]): THREE.BufferGeometry | null {
+function buildEdgeOverlayPositions(slices: EdgeSlice[]): Float32Array | null {
   let totalVerts = 0;
   for (const s of slices) totalVerts += s.vertexCount;
-  if (totalVerts <= 0) return null;
+  if (totalVerts < 2) return null;
 
   const positions = new Float32Array(totalVerts * 3);
   let out = 0;
@@ -117,17 +120,15 @@ function buildEdgeOverlayGeometry(slices: EdgeSlice[]): THREE.BufferGeometry | n
     }
   }
 
-  const overlay = new THREE.BufferGeometry();
-  overlay.setAttribute("position", new THREE.BufferAttribute(positions.subarray(0, out * 3), 3));
-  return overlay;
+  return out >= 2 ? positions.subarray(0, out * 3) : null;
 }
 
-function stripSeamEdgesGeometry(
+function extractFeatureEdgePositions(
   sourceGeo: THREE.BufferGeometry,
   edgeRanges: [number, number, number, string][]
-): THREE.BufferGeometry {
+): Float32Array {
   const posAttr = sourceGeo.getAttribute("position");
-  if (!posAttr) return sourceGeo.clone();
+  if (!posAttr) return new Float32Array(0);
   let totalVerts = 0;
   for (const [, , count, cls] of edgeRanges) {
     if (cls !== "seam" && cls !== "tangent") totalVerts += count;
@@ -143,9 +144,7 @@ function stripSeamEdgesGeometry(
       ptr++;
     }
   }
-  const clean = new THREE.BufferGeometry();
-  clean.setAttribute("position", new THREE.BufferAttribute(out, 3));
-  return clean;
+  return out;
 }
 
 export function CadViewport() {
@@ -182,7 +181,7 @@ export function CadViewport() {
     clipPlane: THREE.Plane;
     faceMeshes: THREE.Mesh[];
     edgeLines: THREE.LineSegments[];
-    displayLines: THREE.LineSegments[];
+    displayLines: LineSegments2[];
     faceMap: Map<string, FaceSlice>;
     edgeMap: Map<string, EdgeSlice>;
     mixer: THREE.AnimationMixer | null;
@@ -274,7 +273,7 @@ export function CadViewport() {
         bbox.getCenter(center);
         bbox.getSize(size);
       }
-      const radius = Math.max(size.length() * 0.5, 10);
+      const radius = Math.max(size.length() * 0.5, 0.5);
       const fovRad = THREE.MathUtils.degToRad(camera.fov);
       const dist = (radius / Math.sin(fovRad / 2)) * 1.15;
 
@@ -285,8 +284,8 @@ export function CadViewport() {
       else if (preset === "iso" || preset === "fit") dir.set(1, -1, 0.82).normalize();
 
       camera.position.copy(center).addScaledVector(dir, dist);
-      camera.near = Math.max(radius * 0.005, 0.05);
-      camera.far = Math.max(radius * 40, 5000);
+      camera.near = Math.max(radius * 0.002, 0.005);
+      camera.far = Math.max(radius * 60, 5000);
       camera.updateProjectionMatrix();
       controls.target.copy(center);
       controls.update();
@@ -304,7 +303,7 @@ export function CadViewport() {
       clipPlane,
       faceMeshes: [] as THREE.Mesh[],
       edgeLines: [] as THREE.LineSegments[],
-      displayLines: [] as THREE.LineSegments[],
+      displayLines: [] as LineSegments2[],
       faceMap: new Map<string, FaceSlice>(),
       edgeMap: new Map<string, EdgeSlice>(),
       mixer: null as THREE.AnimationMixer | null,
@@ -333,7 +332,7 @@ export function CadViewport() {
 
       const state = useViewerStore.getState();
       const camDist = camera.position.distanceTo(controls.target);
-      raycaster.params.Line.threshold = Math.max(camDist * 0.012, 0.6);
+      raycaster.params.Line.threshold = Math.max(camDist * 0.012, 0.02);
 
       let faceHit: { id: string; distance: number } | null = null;
       if (state.pickMode !== "edge" && ctx.faceMeshes.length > 0) {
@@ -419,6 +418,14 @@ export function CadViewport() {
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
+      for (const line of ctx.displayLines) {
+        line.material.resolution.set(w, h);
+      }
+      ctx.overlayRoot.traverse((child) => {
+        if (child instanceof LineSegments2) {
+          child.material.resolution.set(w, h);
+        }
+      });
     });
     ro.observe(container);
 
@@ -573,31 +580,47 @@ export function CadViewport() {
               });
             }
 
-            const cleanGeo = stripSeamEdgesGeometry(obj.geometry, extras.edge_ranges || []);
-            const displayLine = new THREE.LineSegments(
-              cleanGeo,
-              new THREE.LineBasicMaterial({
+            const cleanPositions = extractFeatureEdgePositions(
+              obj.geometry,
+              extras.edge_ranges || []
+            );
+            if (cleanPositions.length >= 6) {
+              const vpW = containerRef.current?.clientWidth || window.innerWidth;
+              const vpH = Math.max(containerRef.current?.clientHeight || window.innerHeight, 1);
+              const lineGeo = new LineSegmentsGeometry();
+              lineGeo.setPositions(cleanPositions);
+              const lineMat = new LineMaterial({
                 color: 0x18181b,
+                linewidth: 1.35,
+                worldUnits: false,
                 transparent: true,
                 opacity: 0.85,
+                resolution: new THREE.Vector2(vpW, vpH),
+                clipping: activePlanes.length > 0,
                 clippingPlanes: activePlanes,
-              })
-            );
-            displayLine.name = `${obj.name}__display`;
-            displayLine.visible = st.showEdges;
-            (obj.parent ?? ctx.modelRoot).add(displayLine);
-            ctx.displayLines.push(displayLine);
+              });
+              const displayLine = new LineSegments2(lineGeo, lineMat);
+              displayLine.name = `${obj.name}__display`;
+              displayLine.visible = st.showEdges;
+              (obj.parent ?? ctx.modelRoot).add(displayLine);
+              ctx.displayLines.push(displayLine);
+            }
           }
         }
 
         ctx.bbox.setFromObject(ctx.modelRoot);
         const size = new THREE.Vector3();
         ctx.bbox.getSize(size);
-        const maxDim = Math.max(size.x, size.y, size.z, 20);
-        const gridScale = Math.max(Math.ceil(maxDim / 80), 1);
+        const maxDim = Math.max(size.x, size.y, size.z, 1);
+        const gridScale =
+          maxDim < 20 ? Math.max(maxDim / 40, 0.05) : Math.max(Math.ceil(maxDim / 80), 1);
         ctx.gridHelper.scale.setScalar(gridScale);
-        ctx.gridHelper.position.set(0, 0, ctx.bbox.isEmpty() ? 0 : ctx.bbox.min.z - 0.05);
-        ctx.axesHelper.scale.setScalar(Math.max(maxDim * 0.015, 0.5));
+        ctx.gridHelper.position.set(
+          0,
+          0,
+          ctx.bbox.isEmpty() ? 0 : ctx.bbox.min.z - Math.min(maxDim * 0.005, 0.05)
+        );
+        ctx.axesHelper.scale.setScalar(Math.max(maxDim * 0.018, 0.04));
 
         ctx.fitCamera("iso");
 
@@ -723,7 +746,8 @@ export function CadViewport() {
       mat.needsUpdate = true;
     }
     for (const line of ctx.displayLines) {
-      const mat = line.material as THREE.LineBasicMaterial;
+      const mat = line.material;
+      mat.clipping = planes.length > 0;
       mat.clippingPlanes = planes;
       mat.needsUpdate = true;
     }
@@ -800,14 +824,22 @@ export function CadViewport() {
         }
       } else {
         const eslice = ctx.edgeMap.get(hoveredElement.id);
-        const geo = eslice ? buildEdgeOverlayGeometry([eslice]) : null;
-        if (geo) {
-          const mat = new THREE.LineBasicMaterial({
+        const positions = eslice ? buildEdgeOverlayPositions([eslice]) : null;
+        if (positions && positions.length >= 6) {
+          const vpW = containerRef.current?.clientWidth || window.innerWidth;
+          const vpH = Math.max(containerRef.current?.clientHeight || window.innerHeight, 1);
+          const geo = new LineSegmentsGeometry();
+          geo.setPositions(positions);
+          const mat = new LineMaterial({
             color: 0x38bdf8,
+            linewidth: 2.5,
+            worldUnits: false,
             depthTest: false,
+            resolution: new THREE.Vector2(vpW, vpH),
+            clipping: activePlanes.length > 0,
             clippingPlanes: activePlanes,
           });
-          const l = new THREE.LineSegments(geo, mat);
+          const l = new LineSegments2(geo, mat);
           l.renderOrder = 30;
           ctx.overlayRoot.add(l);
         }
@@ -834,14 +866,22 @@ export function CadViewport() {
         }
       } else {
         const eslice = ctx.edgeMap.get(selectedElement.id);
-        const geo = eslice ? buildEdgeOverlayGeometry([eslice]) : null;
-        if (geo) {
-          const mat = new THREE.LineBasicMaterial({
+        const positions = eslice ? buildEdgeOverlayPositions([eslice]) : null;
+        if (positions && positions.length >= 6) {
+          const vpW = containerRef.current?.clientWidth || window.innerWidth;
+          const vpH = Math.max(containerRef.current?.clientHeight || window.innerHeight, 1);
+          const geo = new LineSegmentsGeometry();
+          geo.setPositions(positions);
+          const mat = new LineMaterial({
             color: 0x60a5fa,
+            linewidth: 2.8,
+            worldUnits: false,
             depthTest: false,
+            resolution: new THREE.Vector2(vpW, vpH),
+            clipping: activePlanes.length > 0,
             clippingPlanes: activePlanes,
           });
-          const l = new THREE.LineSegments(geo, mat);
+          const l = new LineSegments2(geo, mat);
           l.renderOrder = 32;
           ctx.overlayRoot.add(l);
         }

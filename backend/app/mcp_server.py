@@ -14,6 +14,7 @@ from typing import Any
 from app.config import Settings
 from app.sandbox.ast_audit import audit_script
 from app.sandbox.executor import SandboxExecutor, SandboxResult
+from app.sketch2d import SketchStore, parse_vector_sketch
 from app.storage.artifacts import ArtifactStore
 from app.storage.db import SessionRepository
 
@@ -95,6 +96,15 @@ TOOLS: list[dict[str, Any]] = [
                         "STEP export standard (AP242 preserves assembly names, colors, materials)."
                     ),
                     "default": "AP242",
+                },
+                "sketch_id": {
+                    "type": ["string", "null"],
+                    "description": (
+                        "Optional sketch_id returned by parse_2d_sketch to inject read-only 2D "
+                        "vector profiles into the sandbox (consumed via ch.sketch_face / "
+                        "ch.sketch_wire). Inherited from parent_version_id when omitted."
+                    ),
+                    "default": None,
                 },
                 "export_dir": {
                     "type": ["string", "null"],
@@ -312,6 +322,69 @@ TOOLS: list[dict[str, Any]] = [
         },
         "annotations": _READ_ONLY_ANNOTATIONS,
     },
+    {
+        "name": "parse_2d_sketch",
+        "description": (
+            "Parse a precise 2D vector engineering sketch (.dxf or .svg) into millimeters (mm), "
+            "solve nested outer/hole/island closed profiles (Profile_A, Hole_A1, ...), detect "
+            "regular shapes (circle, rectangle, slot, rounded_rectangle), render an annotated 2D "
+            "preview PNG, and return a sketch_id for read-only sandbox injection via "
+            "build_cad_model(sketch_id=...)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file_path": {
+                    "type": "string",
+                    "description": "Path to the 2D vector file (.dxf or .svg).",
+                },
+                "layers": {
+                    "type": ["array", "null"],
+                    "items": {"type": "string"},
+                    "description": "Optional list of DXF/SVG layer names to include.",
+                    "default": None,
+                },
+                "unit_override": {
+                    "type": ["string", "null"],
+                    "enum": ["mm", "cm", "m", "in", "inch", "ft", None],
+                    "description": "Optional DXF unit override when $INSUNITS is unitless/wrong.",
+                    "default": None,
+                },
+                "scale": {
+                    "type": ["number", "null"],
+                    "description": "Optional uniform scale multiplier (> 0).",
+                    "default": None,
+                },
+                "target_width_mm": {
+                    "type": ["number", "null"],
+                    "description": (
+                        "Optional target overall width in mm (SVG only) for exact physical scaling."
+                    ),
+                    "default": None,
+                },
+                "snap_tolerance_mm": {
+                    "type": "number",
+                    "description": "Endpoint snapping tolerance in mm for closing small gaps.",
+                    "default": 0.05,
+                    "minimum": 0.0001,
+                    "maximum": 5.0,
+                },
+                "include_segments": {
+                    "type": "boolean",
+                    "description": "Include raw curve segment coordinates in the JSON response.",
+                    "default": False,
+                },
+                "output_dir": {
+                    "type": ["string", "null"],
+                    "description": "Optional directory to copy preview.png and sketch.json.",
+                    "default": None,
+                },
+            },
+            "required": ["file_path"],
+            "additionalProperties": False,
+        },
+        "annotations": _MUTATING_LOCAL_ANNOTATIONS,
+    },
 ]
 
 
@@ -343,6 +416,7 @@ class CADToolService:
         data_dir = self.settings.data_dir.resolve()
         self.repo = SessionRepository(data_dir / "ai_cad.db")
         self.artifacts = ArtifactStore(data_dir)
+        self.sketches = SketchStore(data_dir)
         self.sandbox = SandboxExecutor(
             default_timeout_sec=self.settings.sandbox_timeout_sec,
             step_schema=self.settings.step_schema,
@@ -356,6 +430,7 @@ class CADToolService:
         parent_version_id: str | None,
         name: str,
         operation: str,
+        sketch_id: str | None = None,
         result: SandboxResult,
         committed_artifacts: dict[str, str],
         exported_files: dict[str, str],
@@ -366,6 +441,7 @@ class CADToolService:
             "parent_version_id": parent_version_id,
             "name": name,
             "operation": operation,
+            "sketch_id": sketch_id,
             "status": result.status,
             "failure_stage": result.failure_stage,
             "failing_step": result.failing_step,
@@ -400,6 +476,7 @@ class CADToolService:
         disabled_steps: list[str] | None = None,
         design_spec: dict[str, Any] | None = None,
         step_schema: str | None = None,
+        sketch_id: str | None = None,
         export_dir: str | None = None,
     ) -> dict[str, Any]:
         if bool(code) == bool(script_path):
@@ -421,6 +498,18 @@ class CADToolService:
                 raise KeyError(f"Session not found: {session_id}")
             active_session_id = session_id
 
+        effective_sketch_id = sketch_id
+        if effective_sketch_id is None and session_id is not None and parent_version_id is not None:
+            parent_ver = self.repo.get_version(session_id, parent_version_id)
+            if parent_ver is not None:
+                effective_sketch_id = parent_ver.sketch_id
+
+        sketch_json_path: Path | None = None
+        if effective_sketch_id is not None:
+            sketch_json_path = self.sketches.get_sketch_json_path(effective_sketch_id)
+            if sketch_json_path is None:
+                raise KeyError(f"Sketch not found: {effective_sketch_id}")
+
         version_id = uuid.uuid4().hex[:12]
         attempt_dir = self.artifacts.attempt_dir(active_session_id, version_id, "build")
         result = self.sandbox.run_script(
@@ -430,6 +519,7 @@ class CADToolService:
             disabled_steps=disabled_steps,
             design_spec=design_spec,
             step_schema=step_schema or self.settings.step_schema,
+            sketch_json_path=sketch_json_path,
             export_artifacts=True,
             enforce_contract=True,
         )
@@ -453,6 +543,7 @@ class CADToolService:
             status=result.status,
             error_message=result.error_message,
             script_path=committed_script,
+            sketch_id=effective_sketch_id,
             design_spec=design_spec or {},
             params_meta=result.params_meta,
             resolved_params=result.resolved_params,
@@ -473,6 +564,7 @@ class CADToolService:
             parent_version_id=parent_version_id,
             name=name,
             operation="build",
+            sketch_id=effective_sketch_id,
             result=result,
             committed_artifacts=committed_artifacts,
             exported_files=exported_files,
@@ -496,6 +588,12 @@ class CADToolService:
 
         source_code = script_file.read_text(encoding="utf-8")
         merged_override = {**parent.resolved_params, **params_override}
+        sketch_json_path: Path | None = None
+        if parent.sketch_id:
+            sketch_json_path = self.sketches.get_sketch_json_path(parent.sketch_id)
+            if sketch_json_path is None:
+                raise KeyError(f"Sketch referenced by parent version not found: {parent.sketch_id}")
+
         new_version_id = uuid.uuid4().hex[:12]
         attempt_dir = self.artifacts.attempt_dir(session_id, new_version_id, "recalc")
         result = self.sandbox.run_script(
@@ -512,6 +610,7 @@ class CADToolService:
                 or None
             ),
             step_schema=self.settings.step_schema,
+            sketch_json_path=sketch_json_path,
             export_artifacts=True,
             enforce_contract=True,
         )
@@ -534,6 +633,7 @@ class CADToolService:
             status=result.status,
             error_message=result.error_message,
             script_path=committed_script,
+            sketch_id=parent.sketch_id,
             design_spec=parent.design_spec,
             params_meta=result.params_meta,
             resolved_params=result.resolved_params,
@@ -554,6 +654,7 @@ class CADToolService:
             parent_version_id=version_id,
             name=parent.name,
             operation="recalculate_params",
+            sketch_id=parent.sketch_id,
             result=result,
             committed_artifacts=committed_artifacts,
             exported_files=exported_files,
@@ -851,6 +952,46 @@ class CADToolService:
         }
 
 
+    def parse_2d_sketch(
+        self,
+        *,
+        file_path: str,
+        layers: list[str] | None = None,
+        unit_override: str | None = None,
+        scale: float | None = None,
+        target_width_mm: float | None = None,
+        snap_tolerance_mm: float = 0.05,
+        include_segments: bool = False,
+        output_dir: str | None = None,
+    ) -> dict[str, Any]:
+        result = parse_vector_sketch(
+            Path(file_path),
+            store=self.sketches,
+            layers=layers,
+            unit_override=unit_override,
+            scale=scale,
+            target_width_mm=target_width_mm,
+            snap_tolerance_mm=snap_tolerance_mm,
+            include_segments=include_segments,
+        )
+        if output_dir:
+            target = Path(output_dir).resolve()
+            target.mkdir(parents=True, exist_ok=True)
+            exported: dict[str, str] = {}
+            for key, dst_name in (
+                ("preview_png_path", "sketch_preview.png"),
+                ("sketch_json_path", "sketch.json"),
+            ):
+                src_p = Path(result[key])
+                if src_p.is_file():
+                    dst_p = target / dst_name
+                    if src_p.resolve() != dst_p.resolve():
+                        shutil.copy2(src_p, dst_p)
+                    exported[key] = str(dst_p)
+            result["exported_files"] = exported
+        return result
+
+
 def _call_tool(service: CADToolService, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     try:
         if name == "build_cad_model":
@@ -871,6 +1012,8 @@ def _call_tool(service: CADToolService, name: str, arguments: dict[str, Any]) ->
             data = service.check_dfm(**arguments)
         elif name == "query_topology":
             data = service.query_topology(**arguments)
+        elif name == "parse_2d_sketch":
+            data = service.parse_2d_sketch(**arguments)
         else:
             return {
                 "content": [{"type": "text", "text": f"Unknown tool: {name}"}],

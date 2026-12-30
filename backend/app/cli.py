@@ -41,6 +41,20 @@ def _cmd_run_script(args: argparse.Namespace) -> int:
     work_dir.mkdir(parents=True, exist_ok=True)
 
     settings = Settings()
+    sketch_json_path: Path | None = None
+    if args.sketch:
+        cand = Path(args.sketch)
+        if cand.is_file():
+            sketch_json_path = cand.resolve()
+        else:
+            from app.sketch2d import SketchStore
+
+            store = SketchStore(settings.data_dir)
+            resolved_sk = store.get_sketch_json_path(args.sketch)
+            if resolved_sk is None:
+                raise FileNotFoundError(f"Sketch file or sketch_id not found: {args.sketch}")
+            sketch_json_path = resolved_sk
+
     sandbox = SandboxExecutor(
         default_timeout_sec=args.timeout,
         step_schema=args.schema or settings.step_schema,
@@ -50,6 +64,7 @@ def _cmd_run_script(args: argparse.Namespace) -> int:
         work_dir,
         params_override=overrides,
         step_schema=args.schema,
+        sketch_json_path=sketch_json_path,
         export_artifacts=True,
         enforce_contract=not args.no_contract,
     )
@@ -126,6 +141,27 @@ def _cmd_query_topology(args: argparse.Namespace) -> int:
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
+
+
+def _cmd_parse_sketch(args: argparse.Namespace) -> int:
+    service = CADToolService(Settings())
+    layers = (
+        [item.strip() for item in args.layers.split(",") if item.strip()]
+        if args.layers
+        else None
+    )
+    result = service.parse_2d_sketch(
+        file_path=args.sketch_path,
+        layers=layers,
+        unit_override=args.unit,
+        scale=args.scale,
+        target_width_mm=args.target_width,
+        snap_tolerance_mm=args.snap_tol,
+        include_segments=bool(args.include_segments),
+        output_dir=args.out,
+    )
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result.get("status") == "ok" else 1
 
 
 def _cmd_viewer_server(args: argparse.Namespace) -> int:
@@ -208,6 +244,11 @@ def main() -> int:
     p_run.add_argument("--param", action="append", default=[], help="Parameter override key=val.")
     p_run.add_argument("--timeout", type=float, default=15.0, help="Sandbox timeout in seconds.")
     p_run.add_argument("--schema", default="AP242", choices=["AP214", "AP242"])
+    p_run.add_argument(
+        "--sketch",
+        default=None,
+        help="Optional sketch_id or path to sketch.json for read-only 2D profile injection.",
+    )
     p_run.add_argument("--no-contract", action="store_true", help="Skip Code-as-Timeline check.")
 
     p_insp = sub.add_parser("inspect-step", help="Inspect a STEP file inside the isolated sandbox.")
@@ -309,6 +350,28 @@ def main() -> int:
     p_qt.add_argument("--surface", default=None, help="Filter faces by surface_type.")
     p_qt.add_argument("--limit", type=int, default=50)
 
+    p_ps = sub.add_parser(
+        "parse-sketch",
+        help="Parse a 2D vector sketch (.dxf/.svg) into nested profiles and preview PNG.",
+    )
+    p_ps.add_argument("sketch_path", help="Path to .dxf or .svg file.")
+    p_ps.add_argument(
+        "--out",
+        default=None,
+        help="Optional directory to copy preview.png and sketch.json.",
+    )
+    p_ps.add_argument("--layers", default=None, help="Comma-separated layer names to include.")
+    p_ps.add_argument("--unit", default=None, choices=["mm", "cm", "m", "in", "inch", "ft"])
+    p_ps.add_argument("--scale", type=float, default=None)
+    p_ps.add_argument(
+        "--target-width",
+        type=float,
+        default=None,
+        help="Target overall width in mm (SVG).",
+    )
+    p_ps.add_argument("--snap-tol", type=float, default=0.05, help="Endpoint snap tolerance in mm.")
+    p_ps.add_argument("--include-segments", action="store_true")
+
     p_vs = sub.add_parser(
         "viewer-server",
         help="Start the local minimalist ai-cad 3D preview HTTP/SSE server.",
@@ -332,6 +395,8 @@ def main() -> int:
         return _cmd_check_dfm(args)
     if args.command == "query-topology":
         return _cmd_query_topology(args)
+    if args.command == "parse-sketch":
+        return _cmd_parse_sketch(args)
     if args.command == "viewer-server":
         return _cmd_viewer_server(args)
     if args.command == "open-viewer":

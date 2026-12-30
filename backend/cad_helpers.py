@@ -17,6 +17,10 @@ from cad_runtime.helpers import (
     rect_pattern_points,
     safe_chamfer,
     safe_fillet,
+    sketch_face,
+    sketch_profile_ids,
+    sketch_profile_info,
+    sketch_wire,
     tag_part,
 )
 
@@ -37,5 +41,9 @@ __all__ = [
     "rect_pattern_points",
     "safe_chamfer",
     "safe_fillet",
+    "sketch_face",
+    "sketch_profile_ids",
+    "sketch_profile_info",
+    "sketch_wire",
     "tag_part",
 ]

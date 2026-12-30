@@ -183,6 +183,7 @@ class SandboxExecutor:
         disabled_steps: list[str] | None = None,
         design_spec: dict[str, Any] | None = None,
         step_schema: str | None = None,
+        sketch_json_path: Path | None = None,
         timeout_sec: float | None = None,
         export_artifacts: bool = True,
         enforce_contract: bool = True,
@@ -215,6 +216,9 @@ class SandboxExecutor:
                 "design_spec": design_spec,
                 "output_dir": str(work_dir / "artifacts"),
                 "step_schema": step_schema or self.step_schema,
+                "sketch_json_path": str(Path(sketch_json_path).resolve())
+                if sketch_json_path is not None
+                else None,
                 "export_artifacts": export_artifacts,
             },
             timeout_sec=timeout_sec,
