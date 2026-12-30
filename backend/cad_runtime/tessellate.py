@@ -39,7 +39,7 @@ from OCP.TopoDS import TopoDS, TopoDS_Edge, TopoDS_Face
 from OCP.XCAFApp import XCAFApp_Application
 from OCP.XCAFDoc import XCAFDoc_ColorType, XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
 
-from cad_runtime.helpers import copy_shape_metadata, extract_material_info
+from cad_runtime.helpers import copy_shape_metadata, extract_animations, extract_material_info
 from cad_runtime.provenance import collect_leaf_parts
 
 _SCHEMA_MAP = {
@@ -556,6 +556,38 @@ def _pack_glb(gltf_json: dict[str, Any], bin_blob: bytes) -> bytes:
     return header + json_chunk + bin_chunk
 
 
+def _axis_angle_to_quat(
+    axis: tuple[float, float, float], angle_deg: float
+) -> tuple[float, float, float, float]:
+    half = math.radians(angle_deg) * 0.5
+    s = math.sin(half)
+    c = math.cos(half)
+    return (axis[0] * s, axis[1] * s, axis[2] * s, c)
+
+
+def _rotate_vec_by_quat(
+    v: tuple[float, float, float], q: tuple[float, float, float, float]
+) -> tuple[float, float, float]:
+    qx, qy, qz, qw = q
+    vx, vy, vz = v
+    tx = 2.0 * (qy * vz - qz * vy)
+    ty = 2.0 * (qz * vx - qx * vz)
+    tz = 2.0 * (qx * vy - qy * vx)
+    return (
+        vx + qw * tx + (qy * tz - qz * ty),
+        vy + qw * ty + (qz * tx - qx * tz),
+        vz + qw * tz + (qx * ty - qy * tx),
+    )
+
+
+def _pivots_close(a: tuple[float, float, float], b: tuple[float, float, float]) -> bool:
+    return (
+        abs(a[0] - b[0]) <= 1e-6
+        and abs(a[1] - b[1]) <= 1e-6
+        and abs(a[2] - b[2]) <= 1e-6
+    )
+
+
 def export_topology_glb(
     shape: bd.Shape,
     output_path: Path,
@@ -571,10 +603,31 @@ def export_topology_glb(
         `extras.ai_cad.face_ranges = [[global_face_ordinal, first_index, index_count], ...]`.
       - One edge polyline mesh (`mode=1` LINES) with contiguous vertex slices per B-Rep edge
         and `extras.ai_cad.edge_ranges = [[edge_ord, first_vertex, vertex_count, cls], ...]`.
+    When rigid-body animation clips are attached via `attach_animation()`, each leaf part's
+    face and edge meshes are grouped under a shared pivot node and standard glTF 2.0
+    `animations` channels/samplers are emitted so both solid faces and B-Rep edges animate
+    together at 60fps.
     """
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     leaves = collect_leaf_parts(shape)
+    anim_clips = extract_animations(shape)
+    has_animations = bool(anim_clips)
+
+    # Determine per-label pivot node position when animations are attached
+    pivot_by_label: dict[str, tuple[float, float, float]] = {}
+    multi_pivot_labels: set[str] = set()
+    if has_animations:
+        for clip in anim_clips:
+            for track in clip["tracks"]:
+                lbl = str(track["target"])
+                piv = tuple(float(v) for v in track.get("pivot") or (0.0, 0.0, 0.0))
+                if lbl not in pivot_by_label:
+                    pivot_by_label[lbl] = (piv[0], piv[1], piv[2])
+                elif not _pivots_close(pivot_by_label[lbl], (piv[0], piv[1], piv[2])):
+                    multi_pivot_labels.add(lbl)
+        for lbl in multi_pivot_labels:
+            pivot_by_label[lbl] = (0.0, 0.0, 0.0)
 
     faces_by_ord: dict[int, dict[str, Any]] = {}
     edges_by_ord: dict[int, dict[str, Any]] = {}
@@ -587,6 +640,8 @@ def export_topology_glb(
     accessors: list[dict[str, Any]] = []
     meshes: list[dict[str, Any]] = []
     nodes: list[dict[str, Any]] = []
+    scene_root_nodes: list[int] = []
+    nodes_by_label: dict[str, list[int]] = {}
     materials: list[dict[str, Any]] = []
 
     def _append_buffer(raw: bytes, target: int | None = None) -> int:
@@ -675,6 +730,7 @@ def export_topology_glb(
             vert_offset += int(pos.shape[0])
             idx_offset += count
 
+        leaf_face_node_idx: int | None = None
         if pos_parts:
             all_pos = np.ascontiguousarray(np.vstack(pos_parts), dtype=np.float32)
             all_nrm = np.ascontiguousarray(np.vstack(nrm_parts), dtype=np.float32)
@@ -750,7 +806,13 @@ def export_topology_glb(
                     },
                 }
             )
-            nodes.append({"name": leaf.label, "mesh": tri_mesh_idx})
+            leaf_face_node_idx = len(nodes)
+            nodes.append(
+                {
+                    "name": f"{leaf.label}__faces" if has_animations else leaf.label,
+                    "mesh": tri_mesh_idx,
+                }
+            )
 
         # Build part B-Rep edge polylines (mode=1 LINES)
         edge_seg_parts: list[np.ndarray] = []
@@ -796,6 +858,7 @@ def export_topology_glb(
                 }
             edge_v_offset += vcount
 
+        leaf_edge_node_idx: int | None = None
         if edge_seg_parts:
             all_edge_pts = np.ascontiguousarray(np.vstack(edge_seg_parts), dtype=np.float32)
             total_edge_segments += int(all_edge_pts.shape[0] // 2)
@@ -831,10 +894,207 @@ def export_topology_glb(
                     },
                 }
             )
+            leaf_edge_node_idx = len(nodes)
             nodes.append({"name": f"{leaf.label}__edges", "mesh": edge_mesh_idx})
+
+        child_mesh_nodes = [
+            idx for idx in (leaf_face_node_idx, leaf_edge_node_idx) if idx is not None
+        ]
+        if not has_animations:
+            scene_root_nodes.extend(child_mesh_nodes)
+        elif child_mesh_nodes:
+            piv = pivot_by_label.get(leaf.label, (0.0, 0.0, 0.0))
+            if not _pivots_close(piv, (0.0, 0.0, 0.0)):
+                offset_node_idx = len(nodes)
+                nodes.append(
+                    {
+                        "name": f"{leaf.label}__offset",
+                        "translation": [-piv[0], -piv[1], -piv[2]],
+                        "children": child_mesh_nodes,
+                    }
+                )
+                part_root_idx = len(nodes)
+                nodes.append(
+                    {
+                        "name": leaf.label,
+                        "translation": [piv[0], piv[1], piv[2]],
+                        "rotation": [0.0, 0.0, 0.0, 1.0],
+                        "children": [offset_node_idx],
+                    }
+                )
+            else:
+                part_root_idx = len(nodes)
+                nodes.append(
+                    {
+                        "name": leaf.label,
+                        "translation": [0.0, 0.0, 0.0],
+                        "rotation": [0.0, 0.0, 0.0, 1.0],
+                        "children": child_mesh_nodes,
+                    }
+                )
+            scene_root_nodes.append(part_root_idx)
+            nodes_by_label.setdefault(leaf.label, []).append(part_root_idx)
 
     if not meshes:
         raise RuntimeError("No tessellated meshes produced for GLB export.")
+
+    gltf_animations: list[dict[str, Any]] = []
+    anim_summaries: list[dict[str, Any]] = []
+    if has_animations:
+        for clip in anim_clips:
+            channels: list[dict[str, Any]] = []
+            samplers: list[dict[str, Any]] = []
+            for track in clip["tracks"]:
+                target_label = str(track["target"])
+                target_nodes = nodes_by_label.get(target_label) or []
+                if not target_nodes:
+                    continue
+
+                times_arr = np.asarray(track["times"], dtype=np.float32)
+                time_bv = _append_buffer(times_arr.tobytes(), target=None)
+                time_acc = len(accessors)
+                accessors.append(
+                    {
+                        "bufferView": time_bv,
+                        "componentType": 5126,
+                        "count": int(times_arr.size),
+                        "type": "SCALAR",
+                        "min": [float(times_arr.min())],
+                        "max": [float(times_arr.max())],
+                    }
+                )
+
+                interp = str(track.get("interpolation", "LINEAR"))
+                node_piv = pivot_by_label.get(target_label, (0.0, 0.0, 0.0))
+                track_piv = tuple(float(v) for v in track.get("pivot") or (0.0, 0.0, 0.0))
+                use_world_pivot_offset = target_label in multi_pivot_labels and not _pivots_close(
+                    track_piv, (0.0, 0.0, 0.0)
+                )
+
+                # Resolve per-keyframe quaternions (sign-aligned for continuous SLERP)
+                quats: list[tuple[float, float, float, float]] | None = None
+                if track.get("angles_deg") is not None and track.get("axis") is not None:
+                    ax = tuple(float(v) for v in track["axis"])
+                    quats = [
+                        _axis_angle_to_quat((ax[0], ax[1], ax[2]), float(a))
+                        for a in track["angles_deg"]
+                    ]
+                elif track.get("rotations") is not None:
+                    quats = [
+                        (float(q[0]), float(q[1]), float(q[2]), float(q[3]))
+                        for q in track["rotations"]
+                    ]
+
+                if quats is not None:
+                    aligned_quats: list[tuple[float, float, float, float]] = [quats[0]]
+                    for q in quats[1:]:
+                        prev = aligned_quats[-1]
+                        dot = (
+                            prev[0] * q[0]
+                            + prev[1] * q[1]
+                            + prev[2] * q[2]
+                            + prev[3] * q[3]
+                        )
+                        if dot < 0.0:
+                            aligned_quats.append((-q[0], -q[1], -q[2], -q[3]))
+                        else:
+                            aligned_quats.append(q)
+                    quats = aligned_quats
+
+                raw_trans = track.get("translations")
+                trans_list: list[tuple[float, float, float]] | None = None
+                if raw_trans is not None or use_world_pivot_offset:
+                    n_keys = int(times_arr.size)
+                    trans_list = []
+                    for k in range(n_keys):
+                        dx, dy, dz = raw_trans[k] if raw_trans is not None else (0.0, 0.0, 0.0)
+                        if use_world_pivot_offset and quats is not None:
+                            rp = _rotate_vec_by_quat(
+                                (track_piv[0], track_piv[1], track_piv[2]), quats[k]
+                            )
+                            trans_list.append(
+                                (
+                                    track_piv[0] + dx - rp[0],
+                                    track_piv[1] + dy - rp[1],
+                                    track_piv[2] + dz - rp[2],
+                                )
+                            )
+                        else:
+                            trans_list.append(
+                                (node_piv[0] + dx, node_piv[1] + dy, node_piv[2] + dz)
+                            )
+
+                if trans_list is not None:
+                    trans_arr = np.asarray(trans_list, dtype=np.float32)
+                    trans_bv = _append_buffer(trans_arr.tobytes(), target=None)
+                    trans_acc = len(accessors)
+                    accessors.append(
+                        {
+                            "bufferView": trans_bv,
+                            "componentType": 5126,
+                            "count": int(trans_arr.shape[0]),
+                            "type": "VEC3",
+                        }
+                    )
+                    sampler_idx = len(samplers)
+                    samplers.append(
+                        {
+                            "input": time_acc,
+                            "interpolation": interp,
+                            "output": trans_acc,
+                        }
+                    )
+                    for n_idx in target_nodes:
+                        channels.append(
+                            {
+                                "sampler": sampler_idx,
+                                "target": {"node": n_idx, "path": "translation"},
+                            }
+                        )
+
+                if quats is not None:
+                    rot_arr = np.asarray(quats, dtype=np.float32)
+                    rot_bv = _append_buffer(rot_arr.tobytes(), target=None)
+                    rot_acc = len(accessors)
+                    accessors.append(
+                        {
+                            "bufferView": rot_bv,
+                            "componentType": 5126,
+                            "count": int(rot_arr.shape[0]),
+                            "type": "VEC4",
+                        }
+                    )
+                    sampler_idx = len(samplers)
+                    samplers.append(
+                        {
+                            "input": time_acc,
+                            "interpolation": interp,
+                            "output": rot_acc,
+                        }
+                    )
+                    for n_idx in target_nodes:
+                        channels.append(
+                            {
+                                "sampler": sampler_idx,
+                                "target": {"node": n_idx, "path": "rotation"},
+                            }
+                        )
+
+            if channels:
+                gltf_animations.append(
+                    {
+                        "name": str(clip["name"]),
+                        "channels": channels,
+                        "samplers": samplers,
+                    }
+                )
+                anim_summaries.append(
+                    {
+                        "name": str(clip["name"]),
+                        "duration": float(clip["duration"]),
+                        "channel_count": len(channels),
+                    }
+                )
 
     gltf_doc: dict[str, Any] = {
         "asset": {
@@ -848,11 +1108,13 @@ def export_topology_glb(
                     "part_count": len(leaves),
                     "face_count": global_face_ord,
                     "edge_count": global_edge_ord,
+                    "animation_count": len(gltf_animations),
+                    "animations": anim_summaries,
                 }
             },
         },
         "scene": 0,
-        "scenes": [{"name": "ai_cad_scene", "nodes": list(range(len(nodes)))}],
+        "scenes": [{"name": "ai_cad_scene", "nodes": scene_root_nodes}],
         "nodes": nodes,
         "meshes": meshes,
         "materials": materials,
@@ -860,6 +1122,8 @@ def export_topology_glb(
         "bufferViews": buffer_views,
         "buffers": [{"byteLength": len(bin_chunks)}],
     }
+    if gltf_animations:
+        gltf_doc["animations"] = gltf_animations
 
     glb_bytes = _pack_glb(gltf_doc, bytes(bin_chunks))
     output_path.write_bytes(glb_bytes)
@@ -872,6 +1136,8 @@ def export_topology_glb(
         "edge_count": global_edge_ord,
         "triangle_count": total_triangles,
         "edge_segment_count": total_edge_segments,
+        "animation_count": len(gltf_animations),
+        "animations": anim_summaries,
     }
 
 

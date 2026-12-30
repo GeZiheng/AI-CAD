@@ -3,6 +3,7 @@
 from cad_runtime.helpers import (
     OVER_CUT_MM,
     FeatureOperationError,
+    attach_animation,
     bolt_circle_points,
     check_interference,
     edges_parallel_to,
@@ -22,6 +23,7 @@ from cad_runtime.helpers import (
 __all__ = [
     "OVER_CUT_MM",
     "FeatureOperationError",
+    "attach_animation",
     "bolt_circle_points",
     "check_interference",
     "edges_parallel_to",

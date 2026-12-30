@@ -86,7 +86,7 @@ def extract_material_info(shape: bd.Shape) -> dict[str, Any] | None:
 
 
 def copy_shape_metadata(src: bd.Shape, dst: bd.Shape) -> bd.Shape:
-    """Copy label, color, and material metadata from `src` to `dst`."""
+    """Copy label, color, material, and animation metadata from `src` to `dst`."""
     if getattr(src, "label", ""):
         dst.label = src.label
     if getattr(src, "color", None) is not None:
@@ -97,7 +97,223 @@ def copy_shape_metadata(src: bd.Shape, dst: bd.Shape) -> bd.Shape:
     custom = getattr(src, "_ai_cad_material", None)
     if custom is not None:
         dst._ai_cad_material = dict(custom)
+    anims = getattr(src, "_ai_cad_animations", None)
+    if anims:
+        dst._ai_cad_animations = [
+            {
+                "name": str(clip["name"]),
+                "duration": float(clip["duration"]),
+                "tracks": [dict(track) for track in clip["tracks"]],
+            }
+            for clip in anims
+        ]
     return dst
+
+
+def extract_animations(shape: bd.Shape) -> list[dict[str, Any]]:
+    """Return normalized glTF animation clip definitions attached to `shape`, if any."""
+    raw = getattr(shape, "_ai_cad_animations", None)
+    if not isinstance(raw, list) or not raw:
+        return []
+    return [
+        {
+            "name": str(clip["name"]),
+            "duration": float(clip["duration"]),
+            "tracks": [dict(track) for track in clip["tracks"]],
+        }
+        for clip in raw
+        if isinstance(clip, dict) and clip.get("name") and clip.get("tracks")
+    ]
+
+
+def _normalize_vec3(vec: Any, name: str) -> tuple[float, float, float]:
+    if not isinstance(vec, (tuple, list)) or len(vec) != 3:
+        raise ValueError(f"{name} must be a 3-element sequence, got {vec!r}.")
+    vals = (float(vec[0]), float(vec[1]), float(vec[2]))
+    if not all(math.isfinite(v) for v in vals):
+        raise ValueError(f"{name} must contain finite numbers, got {vec!r}.")
+    return vals
+
+
+def _normalize_quat(quat: Any, name: str) -> tuple[float, float, float, float]:
+    if not isinstance(quat, (tuple, list)) or len(quat) != 4:
+        raise ValueError(f"{name} must be a 4-element quaternion (x,y,z,w), got {quat!r}.")
+    x, y, z, w = (float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3]))
+    mag = math.sqrt(x * x + y * y + z * z + w * w)
+    if not math.isfinite(mag) or mag <= 1e-12:
+        raise ValueError(f"{name} must be a non-zero quaternion, got {quat!r}.")
+    return (x / mag, y / mag, z / mag, w / mag)
+
+
+def _subdivide_angle_track(
+    times: list[float],
+    angles_deg: list[float],
+    translations: list[tuple[float, float, float]] | None,
+    max_step_deg: float = 60.0,
+) -> tuple[list[float], list[float], list[tuple[float, float, float]] | None]:
+    """Subdivide large angular steps so glTF quaternion SLERP preserves multi-turn spins."""
+    out_t: list[float] = [times[0]]
+    out_a: list[float] = [angles_deg[0]]
+    out_tr: list[tuple[float, float, float]] | None = (
+        [translations[0]] if translations is not None else None
+    )
+
+    for idx in range(len(times) - 1):
+        t0, t1 = times[idx], times[idx + 1]
+        a0, a1 = angles_deg[idx], angles_deg[idx + 1]
+        delta_a = abs(a1 - a0)
+        steps = max(1, int(math.ceil(delta_a / max_step_deg)))
+        for s in range(1, steps + 1):
+            frac = s / steps
+            out_t.append(t0 + (t1 - t0) * frac)
+            out_a.append(a0 + (a1 - a0) * frac)
+            if out_tr is not None and translations is not None:
+                p0, p1 = translations[idx], translations[idx + 1]
+                out_tr.append(
+                    (
+                        p0[0] + (p1[0] - p0[0]) * frac,
+                        p0[1] + (p1[1] - p0[1]) * frac,
+                        p0[2] + (p1[2] - p0[2]) * frac,
+                    )
+                )
+    return out_t, out_a, out_tr
+
+
+def attach_animation(
+    shape: bd.Shape,
+    *,
+    name: str,
+    tracks: list[dict[str, Any]],
+    duration: float | None = None,
+) -> bd.Shape:
+    """Attach a keyframed rigid-body animation clip to an assembly for glTF 2.0 GLB export.
+
+    Each track dict in `tracks` supports:
+      - `target`: leaf part label (`str`) or list of leaf part labels (`list[str]`)
+      - `times`: monotonic keyframe timestamps in seconds (`list[float]`, len >= 2)
+      - `translations`: optional list of `[dx, dy, dz]` delta translations in mm
+      - `pivot`: optional `[px, py, pz]` world rotation pivot in mm (default `(0, 0, 0)`)
+      - `axis`: optional `[ax, ay, az]` world rotation axis (required with `angles_deg`)
+      - `angles_deg`: optional rotation angles in degrees around `(pivot, axis)`
+      - `rotations`: optional unit quaternions `[qx, qy, qz, qw]` (exclusive with `angles_deg`)
+      - `interpolation`: `"LINEAR"` (default) or `"STEP"`
+    """
+    if shape is None:
+        raise ValueError("Cannot attach animation to None shape.")
+    clip_name = str(name).strip()
+    if not clip_name:
+        raise ValueError("Animation name must be a non-empty string.")
+    if not isinstance(tracks, list) or not tracks:
+        raise ValueError("attach_animation() requires a non-empty list of tracks.")
+
+    normalized_tracks: list[dict[str, Any]] = []
+    max_time = 0.0
+
+    for t_idx, raw_track in enumerate(tracks):
+        if not isinstance(raw_track, dict):
+            raise ValueError(f"Track #{t_idx} must be a dict.")
+        raw_target = raw_track.get("target")
+        if isinstance(raw_target, str):
+            targets = [raw_target.strip()]
+        elif isinstance(raw_target, (list, tuple)):
+            targets = [str(x).strip() for x in raw_target if str(x).strip()]
+        else:
+            raise ValueError(f"Track #{t_idx} 'target' must be a str or list[str].")
+        if not targets or any(not t for t in targets):
+            raise ValueError(f"Track #{t_idx} 'target' must be non-empty.")
+
+        raw_times = raw_track.get("times")
+        if not isinstance(raw_times, (list, tuple)) or len(raw_times) < 2:
+            raise ValueError(f"Track #{t_idx} 'times' must have at least 2 timestamps.")
+        times = [float(v) for v in raw_times]
+        if any(not math.isfinite(v) or v < 0.0 for v in times):
+            raise ValueError(f"Track #{t_idx} 'times' must be finite and >= 0.")
+        for k in range(len(times) - 1):
+            if times[k + 1] < times[k]:
+                raise ValueError(f"Track #{t_idx} 'times' must be monotonically non-decreasing.")
+
+        interp = str(raw_track.get("interpolation", "LINEAR")).upper()
+        if interp not in {"LINEAR", "STEP"}:
+            raise ValueError(f"Track #{t_idx} unsupported interpolation {interp!r}.")
+
+        raw_trans = raw_track.get("translations")
+        translations: list[tuple[float, float, float]] | None = None
+        if raw_trans is not None:
+            if not isinstance(raw_trans, (list, tuple)) or len(raw_trans) != len(times):
+                raise ValueError(f"Track #{t_idx} 'translations' length must match 'times'.")
+            translations = [_normalize_vec3(v, f"track[{t_idx}].translations") for v in raw_trans]
+
+        raw_angles = raw_track.get("angles_deg")
+        raw_rots = raw_track.get("rotations")
+        if raw_angles is not None and raw_rots is not None:
+            raise ValueError(f"Track #{t_idx} cannot specify both 'angles_deg' and 'rotations'.")
+        if translations is None and raw_angles is None and raw_rots is None:
+            raise ValueError(
+                f"Track #{t_idx} must specify 'translations', 'angles_deg', or 'rotations'."
+            )
+
+        pivot = (
+            _normalize_vec3(raw_track["pivot"], f"track[{t_idx}].pivot")
+            if raw_track.get("pivot") is not None
+            else (0.0, 0.0, 0.0)
+        )
+        axis_unit: tuple[float, float, float] | None = None
+        angles_deg: list[float] | None = None
+        rotations: list[tuple[float, float, float, float]] | None = None
+
+        if raw_angles is not None:
+            if not isinstance(raw_angles, (list, tuple)) or len(raw_angles) != len(times):
+                raise ValueError(f"Track #{t_idx} 'angles_deg' length must match 'times'.")
+            angles_deg = [float(a) for a in raw_angles]
+            if any(not math.isfinite(a) for a in angles_deg):
+                raise ValueError(f"Track #{t_idx} 'angles_deg' must be finite.")
+            raw_axis = raw_track.get("axis")
+            if raw_axis is None:
+                raise ValueError(f"Track #{t_idx} requires 'axis' when 'angles_deg' is specified.")
+            ax, ay, az = _normalize_vec3(raw_axis, f"track[{t_idx}].axis")
+            amag = math.sqrt(ax * ax + ay * ay + az * az)
+            if amag <= 1e-12:
+                raise ValueError(f"Track #{t_idx} 'axis' must be non-zero.")
+            axis_unit = (ax / amag, ay / amag, az / amag)
+            if interp == "LINEAR":
+                times, angles_deg, translations = _subdivide_angle_track(
+                    times, angles_deg, translations
+                )
+        elif raw_rots is not None:
+            if not isinstance(raw_rots, (list, tuple)) or len(raw_rots) != len(times):
+                raise ValueError(f"Track #{t_idx} 'rotations' length must match 'times'.")
+            rotations = [_normalize_quat(q, f"track[{t_idx}].rotations") for q in raw_rots]
+
+        max_time = max(max_time, times[-1])
+        for target_label in targets:
+            normalized_tracks.append(
+                {
+                    "target": target_label,
+                    "times": times,
+                    "translations": translations,
+                    "pivot": pivot,
+                    "axis": axis_unit,
+                    "angles_deg": angles_deg,
+                    "rotations": rotations,
+                    "interpolation": interp,
+                }
+            )
+
+    clip_duration = float(duration) if duration is not None else max_time
+    if not math.isfinite(clip_duration) or clip_duration <= 0.0:
+        raise ValueError(f"Animation duration must be positive, got {clip_duration}.")
+
+    existing = extract_animations(shape)
+    existing = [c for c in existing if c["name"] != clip_name]
+    existing.append(
+        {
+            "name": clip_name,
+            "duration": clip_duration,
+            "tracks": normalized_tracks,
+        }
+    )
+    shape._ai_cad_animations = existing
+    return shape
 
 
 def _normalize_color(color: str | tuple[float, ...] | list[float] | bd.Color) -> bd.Color:

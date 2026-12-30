@@ -22,7 +22,7 @@
   - `app/`：`mcp_server.py`（9 工具 Stdio MCP Server，含 `query_topology`）、`cli.py`（离线执行 / STEP 检查 / 渲染 / DFM / `query-topology` / `viewer-server` / `open-viewer` / MCP 入口）、`viewer_server/`（极简本地 3D 预览 HTTP/SSE 服务）、`viewer_launcher.py`（Windows Job Object 安全的 3D 浏览器预览启动封装）、`config.py`、`sandbox/`（AST 白名单审计 + 隔离子进程池）、`storage/`（SQLite 版本树 + 本地产物仓储，含 `topology_map.json`）；
   - `cad_helpers.py`（顶层导入别名 `import cad_helpers as ch`）与 `cad_runtime/`（沙箱内纯几何运行时，严禁反向依赖上层服务：`helpers.py`、`runner.py`、`inspect_dfm.py`、`tessellate.py`、`render_hlr.py`、`provenance.py`）；
   - `tests/`：自动化回归测试集。
-- `frontend/`（M3 已落地的极简本地 3D 预览页：`React 19` + `Vite` + `Three.js` + `Zustand` + `Tailwind`，支持 B-Rep 面/边拾取、`made_by` 溯源、宿主面内环、0-Token `PARAMS` 滑块重算、时间线高亮与实时剖切）。
+- `frontend/`（M3 已落地的极简本地 3D 预览页：`React 19` + `Vite` + `Three.js` + `Zustand` + `Tailwind`，支持 B-Rep 面/边拾取、`made_by` 溯源、宿主面内环、0-Token `PARAMS` 滑块重算、时间线高亮、实时剖切与 glTF 2.0 `AnimationMixer` 60fps 机构动画播放）。
 - 外部输出目录 `D:\Projects\cad_cases\`（仓库外）：按 `ai_cad/`、`text_to_cad/` 归档生成产物，严禁在盲测时读取参考。
 - 完整仓库目录树及 M3～M4 规划模块（`sketch2d/`、`viewer_server/`、`provenance.py`、`frontend/`、`benchmarks/`）以 [docs/roadmap.md](docs/roadmap.md) 为唯一权威基线。
 
@@ -61,8 +61,10 @@
   3. **两者都做并横向对比**：**必须并行启动两个完全隔离的独立子 Agent** 各自从零独立建模与自修复，完成后再由主 Agent 定量对比 B-Rep 合法性、结构方案、包围盒、孔系、体积、干涉、耗时与导出产物差异。
 - **盲测隔离与统一输出目录铁律**：
   - **统一输出目录**：无论使用 `ai-cad` 还是 `text-to-cad`，除非用户另行指定输出路径，生成的建模脚本、STEP/GLB/STL 与预览图统一输出至外部目录 `D:\Projects\cad_cases\`（按工具归档为 `D:\Projects\cad_cases\ai_cad\<case_name>\` 与 `D:\Projects\cad_cases\text_to_cad\<case_name>\`），不在本项目仓库内堆积案例产物。
-  - **严格盲测禁止参考**：**未经用户明确要求，严禁读取、列出、搜索或参考 `D:\Projects\cad_cases\` 内的任何已有案例**（在执行用户建模需求时亦不得翻阅 `backend/tests/` 中的基线建模脚本作为参考）；该目录仅作为**输出结果目录**，仅当用户明确指定检查、修改或横向对比某个已有案例时方可读取。
-  - **双方案对比独立子 Agent 隔离**：选择「两者都做并横向对比」时，**严禁主 Agent 在同一上下文中串行建模或向两个方案共享几何设计/坐标/尺寸假设**。主 Agent 须运行时自主委派两个彼此隔离的独立子 Agent（分别对应 `ai-cad` 与 `text-to-cad`）：仅原样透传用户原始需求、各自 Skill 路径与专属输出目录，严禁主 Agent 提前拆解结构或补全未指定尺寸；两个子 Agent 各自独立完成规划、建模、自修复、验证与导出，严禁读取对方产物；待两者全部完成后，再由主 Agent 统一对两套独立产出做定量横向对比与视觉评审。
+  - **严格盲测禁止参考（默认仅对新建模型生效，用户可显式放行）**：在**新建独立模型**时，**未经用户明确要求，严禁读取、列出、搜索或参考 `D:\Projects\cad_cases\` 内的任何已有案例、`backend/tests/` 中的基线脚本，以及 `backend/data/sessions/` / `backend/data/ai_cad.db` 中的过往会话，亦不得调用 `list_models` / `get_model` 查阅历史模型**；`D:\Projects\cad_cases\` 仅作为**输出结果目录**。仅当任务属于**修改/续接/回溯已有模型**，或**用户明确要求参考、检查、复用或横向对比某个历史模型/已有案例**时，方可按需调用 `list_models` / `get_model` 或读取用户指定的历史产物。
+  - **子 Agent 上下文隔离与同模型续接铁律（方案 A）**：
+    - **单工具新建与同模型续接**：新建独立 CAD 模型时（无论是单跑 `ai-cad` 还是单跑 `text-to-cad`），主 Agent 须运行时自主委派 1 个该模型专属的独立子 Agent，仅透传本次模型已确认的需求、对应 Skill 路径与专属输出目录（隔离主会话中其他模型或无关开发的上下文污染）。完成后保持该子 Agent 空闲待命（勿主动 `kill`），同一主会话内对该模型的后续多轮修改直接通过 `send_message` 续接复用其 `conversationId`；仅在新建另一模型或用户明确要求从零重做时另起新子 Agent。
+    - **双方案对比并行盲测隔离**：选择「两者都做并横向对比」时，**严禁主 Agent 在同一上下文中串行建模或向两个方案共享几何设计/坐标/尺寸假设**。主 Agent 须并行委派两个彼此隔离的独立子 Agent（分别对应 `ai-cad` 与 `text-to-cad`）：仅原样透传用户原始需求、各自 Skill 路径与专属输出目录，严禁主 Agent 提前拆解结构或补全未指定尺寸；两个子 Agent 各自独立完成规划、建模、自修复、验证与导出，严禁读取对方产物；待两者全部完成后，再由主 Agent 统一对两套独立产出做定量横向对比与视觉评审。对比结束后若用户决定继续修改其中某一方案，可直接 `send_message` 续接对应的子 Agent。
 - **生成后自动打开自研 3D 预览铁律**：每次通过自研 `ai-cad`（或双方案对比中的 `ai-cad` 部分）完成建模/修改并成功落库后，除非用户明确说明不需要预览，**必须自动执行 `uv run python -m app.cli open-viewer --session "<session_id>" --version "<version_id>" --agent-mode`**（在 `D:\Projects\AI_CAD\backend` 下通过 `run_command(..., IsDaemon=true, WaitMsBeforeAsync=8000)` 运行），打开自研本地 3D 预览页（支持 0-Token `PARAMS` 滑块重算、时间线高亮与 `made_by` 溯源），并防止 Windows Job Object 的 `KILL_ON_JOB_CLOSE` 在浏览器完成 IPC 接力前或冷启动时误杀浏览器进程。若命令返回退出码 `2`（`status == "server_not_running"`），先在 `D:\Projects\AI_CAD\backend` 通过 `run_command(..., CommandLine="uv run python -m app.cli viewer-server --host 127.0.0.1 --port 8765", IsDaemon=true, WaitMsBeforeAsync=500)` 在后台驻留启动本地预览服务，再重新执行 `uv run python -m app.cli open-viewer --session "<session_id>" --version "<version_id>" --agent-mode --wait-server 10`（`IsDaemon=true, WaitMsBeforeAsync=10000`）；若启动失败，则如实提示并保留产物与离线渲染图。无论是否自动弹出窗口，最终回复中都必须提供可点击的 Markdown 链接 `[打开 3D 预览](<url>)`（勿只输出裸 URL）。该步骤仅由 Agent 在建模交付环节执行，不耦合进无状态 MCP 工具内部以免影响自动化测试；若使用 `text-to-cad` 建模，则继续使用 `text-to-cad` 自带的 viewer。
 - **宿主智能 + 渐进式 Skill**：由宿主大模型直接规划、编写并修改建模代码；Core Skill（[SKILL.md](.agents/skills/ai-cad/SKILL.md)）保持精简，工艺红线与 API 范式按需读取 `references/`。
 - **四条反幻觉硬约束**：

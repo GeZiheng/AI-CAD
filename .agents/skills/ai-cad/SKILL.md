@@ -20,7 +20,7 @@ Build deterministic, parametric mechanical parts (`mm`) using the project's
 2. **Write a `Code-as-Timeline` script** (see [references/build123d-and-helpers.md](references/build123d-and-helpers.md)):
    - Top-level `PARAMS` dict (`{"default": ..., "min": ..., "max": ..., "unit": "mm", "desc": ...}`).
    - Ordered `step_01_*`, `step_02_*`, ... pure functions: **base -> bosses / gussets / ribs -> holes / pockets / slots -> patterns -> chamfers / fillets (last)**.
-   - `build_part(params)` dispatcher returning `ch.ensure_single_solid(body)` for single parts, or `ch.make_assembly([...], label=..., check_interference=True)` for multi-part light assemblies (load [references/assemblies.md](references/assemblies.md)).
+   - `build_part(params)` dispatcher returning `ch.ensure_single_solid(body)` for single parts, or `ch.make_assembly([...], label=..., check_interference=True)` for multi-part light assemblies (load [references/assemblies.md](references/assemblies.md)). When the assembly is a **moving mechanism** (grippers, leadscrew slides, linkages, hinges, gears, cranks, etc.), attach a real kinematic motion clip via **`ch.attach_animation(asm, name=..., duration=..., tracks=...)`** so the exported GLB and local 3D preview play 60fps motion automatically (and stay linked when `PARAMS` change).
    - `verify(body, params) -> None` asserting expected solid count, `body.is_valid`, positive volume, bounding box dimensions, hole diameters/counts, and (for assemblies) `ch.check_interference(body)["passed"]`.
 3. **Execute & export via `build_cad_model`**:
    - Pass `code`, `name`, optional `design_spec` (`{overall_bbox_mm, expected_solid_count, expected_holes}`), and `export_dir` (when the user does not specify a path, default to `D:\Projects\cad_cases\ai_cad\<case_name>`).
@@ -44,7 +44,7 @@ Build deterministic, parametric mechanical parts (`mm`) using the project's
 2. **Numbers come from code & OCCT queries, never visual guesses**: verify bounds, volume, and hole diameters/counts via `verify()` and `inspect_report`.
 3. **Report `Assumptions` explicitly** for every dimension or engineering default not specified by the user.
 4. **Never use fragile raw topology indexing** (`.faces()[i]`, `.edges()[j]`, `list(...faces())[i]`); use `cad_helpers` semantic selectors (`extreme_face`, `edges_parallel_to`, `faces_by_normal`).
-5. **Strict blind-test isolation**: Never read, list, search, or reference existing cases under `D:\Projects\cad_cases\` (or baseline scripts in `backend/tests/`) unless explicitly asked by the user; treat `D:\Projects\cad_cases\` strictly as an output directory.
+5. **Strict blind-test isolation (new models by default; user-overridable)**: When building a **new standalone model**, never read, list, search, or reference existing cases under `D:\Projects\cad_cases\`, baseline scripts in `backend/tests/`, or prior sessions under `backend/data/sessions/` / `backend/data/ai_cad.db`, and do not call `list_models` or `get_model` to inspect past models unless explicitly requested by the user. Only use `list_models` / `get_model` or read prior artifacts when **modifying, continuing, or rolling back an existing model**, or when the **user explicitly asks to reference or reuse** a previous model/case. Treat `D:\Projects\cad_cases\` strictly as an output directory.
 
 ## References (Load Only When Needed)
 

@@ -41,6 +41,7 @@ def verify(body, params):
 - `ch.tag_part(shape, *, label, color=None, material=None, density_kg_m3=None) -> bd.Shape`
 - `ch.ensure_assembly(shape, *, expected_solids=None) -> bd.Compound`
 - `ch.make_assembly(parts, *, label="assembly", check_interference=False, allowed_overlap_mm3=1e-3, allowed_pairs=None) -> bd.Compound`
+- `ch.attach_animation(shape, *, name, tracks, duration=None) -> bd.Shape` (glTF 2.0 60fps rigid-body mechanism animation for GLB & local 3D preview)
 - `ch.check_interference(shape, *, allowed_overlap_mm3=1e-3, allowed_pairs=None) -> dict`
 - `ch.faces_by_normal(shape, direction=(0, 0, 1), tol_deg=2.0) -> list[bd.Face]`
 - `ch.extreme_face(shape, axis="Z", highest=True) -> bd.Face`

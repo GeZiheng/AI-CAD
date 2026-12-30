@@ -326,3 +326,127 @@ def test_assembly_topology_glb_and_mcp_query_topology(tmp_path: Path) -> None:
     )
     assert step_filtered["matched_face_count"] == 1
     assert abs(step_filtered["faces"][0]["geometry"]["diameter_mm"] - 14.0) < 0.05
+
+
+ANIMATED_ASSEMBLY_SCRIPT = '''
+import build123d as bd
+import cad_helpers as ch
+
+PARAMS = {
+    "stroke": {"default": 12.0, "min": 4.0, "max": 24.0, "unit": "mm"},
+}
+
+
+def step_01_base(params):
+    return ch.tag_part(
+        bd.Box(40.0, 40.0, 6.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)),
+        label="base_plate",
+        color="#8C949E",
+    )
+
+
+def step_02_slider(params):
+    return ch.tag_part(
+        bd.Pos(0.0, 0.0, 10.0)
+        * bd.Box(16.0, 16.0, 8.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)),
+        label="slider",
+        color="#2563EB",
+    )
+
+
+def step_03_rotor(params):
+    return ch.tag_part(
+        bd.Pos(0.0, 0.0, 26.0) * bd.Cylinder(4.0, 12.0),
+        label="rotor",
+        color="#D2D8DF",
+    )
+
+
+def build_part(params, disabled_steps=None):
+    base = step_01_base(params)
+    slider = step_02_slider(params)
+    rotor = step_03_rotor(params)
+    asm = ch.make_assembly([base, slider, rotor], label="animated_stage")
+    s = params["stroke"]
+    return ch.attach_animation(
+        asm,
+        name="cycle",
+        duration=2.0,
+        tracks=[
+            {
+                "target": "slider",
+                "times": [0.0, 1.0, 2.0],
+                "translations": [[0.0, 0.0, 0.0], [0.0, 0.0, s], [0.0, 0.0, 0.0]],
+            },
+            {
+                "target": "rotor",
+                "times": [0.0, 2.0],
+                "pivot": [0.0, 0.0, 26.0],
+                "axis": [0.0, 0.0, 1.0],
+                "angles_deg": [0.0, 720.0],
+            },
+        ],
+    )
+
+
+def verify(body, params):
+    assert len(body.solids()) == 3
+'''
+
+
+def test_animated_assembly_glb_export(tmp_path: Path) -> None:
+    svc = CADToolService(Settings(data_dir=tmp_path / "data"))
+    res = svc.build_cad_model(code=ANIMATED_ASSEMBLY_SCRIPT, name="anim_stage")
+    assert res["status"] == "ok", res
+
+    gltf, bin_blob = _parse_glb(Path(res["artifacts"]["glb"]))
+    meta = gltf["asset"]["extras"]["ai_cad"]
+    assert meta["topology_preserved"] is True
+    assert meta["animation_count"] == 1
+    assert meta["animations"][0]["name"] == "cycle"
+    assert abs(meta["animations"][0]["duration"] - 2.0) < 1e-6
+
+    anims = gltf.get("animations")
+    assert isinstance(anims, list) and len(anims) == 1
+    clip = anims[0]
+    assert clip["name"] == "cycle"
+
+    # Both slider (translation) and rotor (rotation) channels exist and target grouped part nodes
+    channels_by_path: dict[str, list[dict[str, Any]]] = {}
+    for ch_entry in clip["channels"]:
+        channels_by_path.setdefault(ch_entry["target"]["path"], []).append(ch_entry)
+    assert len(channels_by_path.get("translation", [])) == 1
+    assert len(channels_by_path.get("rotation", [])) == 1
+
+    # Verify rotor's 720-degree spin was auto-subdivided (> 2 keyframes) with valid unit quaternions
+    rot_ch = channels_by_path["rotation"][0]
+    rot_node = gltf["nodes"][rot_ch["target"]["node"]]
+    assert rot_node["name"] == "rotor"
+    assert rot_node["translation"] == [0.0, 0.0, 26.0]
+    # Grouped pivot node -> offset node -> [face node, edge node]
+    offset_node = gltf["nodes"][rot_node["children"][0]]
+    assert offset_node["translation"] == [0.0, 0.0, -26.0]
+    assert len(offset_node["children"]) == 2
+
+    rot_sampler = clip["samplers"][rot_ch["sampler"]]
+    time_acc = gltf["accessors"][rot_sampler["input"]]
+    rot_acc = gltf["accessors"][rot_sampler["output"]]
+    assert time_acc["count"] >= 13  # 720 deg / 60 deg = 12 segments -> 13 samples
+    assert time_acc["min"] == [0.0]
+    assert time_acc["max"] == [2.0]
+    assert rot_acc["type"] == "VEC4"
+    assert rot_acc["count"] == time_acc["count"]
+
+    # Verify consecutive quaternion dots are positive (no shortest-arc flip)
+    bv = gltf["bufferViews"][rot_acc["bufferView"]]
+    raw_q = bin_blob[bv["byteOffset"] : bv["byteOffset"] + bv["byteLength"]]
+    quats = [struct.unpack_from("<4f", raw_q, i * 16) for i in range(rot_acc["count"])]
+    for q0, q1 in zip(quats[:-1], quats[1:], strict=True):
+        dot = sum(a * b for a, b in zip(q0, q1, strict=True))
+        assert dot > 0.5
+
+    # Provenance & face_ranges remain intact alongside animations
+    topo = json.loads(Path(res["artifacts"]["topology_map"]).read_text(encoding="utf-8"))
+    assert topo["summary"]["mapped_face_ratio"] == 1.0
+    assert topo["summary"]["part_count"] == 3
+

@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import type {
+  AnimationClipInfo,
   CameraPreset,
   ModelDetail,
   PickedElement,
@@ -24,6 +25,17 @@ interface ViewerState {
   hoveredElement: PickedElement | null;
   selectedElement: PickedElement | null;
   hoveredStep: string | null;
+
+  animations: AnimationClipInfo[];
+  activeAnimation: string | null;
+  animActive: boolean;
+  animPlaying: boolean;
+  animTime: number;
+  animSpeed: number;
+  animLoop: boolean;
+  animSeekRequest: { time: number; seq: number } | null;
+  animResetSeq: number;
+  animPoseSeq: number;
 
   pickMode: PickMode;
   showEdges: boolean;
@@ -51,6 +63,17 @@ interface ViewerState {
   setHoveredStep: (stepName: string | null) => void;
   setFocusedParam: (key: string | null) => void;
 
+  setAnimations: (clips: AnimationClipInfo[]) => void;
+  setActiveAnimation: (name: string | null) => void;
+  setAnimPlaying: (playing: boolean) => void;
+  toggleAnimPlaying: () => void;
+  setAnimTime: (time: number) => void;
+  seekAnimation: (time: number) => void;
+  resetAnimation: () => void;
+  setAnimSpeed: (speed: number) => void;
+  toggleAnimLoop: () => void;
+  bumpAnimPoseSeq: () => void;
+
   setPickMode: (mode: PickMode) => void;
   toggleEdges: () => void;
   toggleGrid: () => void;
@@ -76,6 +99,17 @@ export const useViewerStore = create<ViewerState>((set, get) => ({
   hoveredElement: null,
   selectedElement: null,
   hoveredStep: null,
+
+  animations: [],
+  activeAnimation: null,
+  animActive: false,
+  animPlaying: false,
+  animTime: 0,
+  animSpeed: 1,
+  animLoop: true,
+  animSeekRequest: null,
+  animResetSeq: 0,
+  animPoseSeq: 0,
 
   pickMode: "auto",
   showEdges: true,
@@ -170,6 +204,12 @@ export const useViewerStore = create<ViewerState>((set, get) => ({
         topology,
         draftParams,
         disabledSteps: [],
+        animations: [],
+        activeAnimation: null,
+        animActive: false,
+        animPlaying: false,
+        animTime: 0,
+        animSeekRequest: null,
         glbUrl: `/api/models/${encodeURIComponent(sessionId)}/${encodeURIComponent(versionId)}/glb?t=${Date.now()}`,
         loading: false,
       });
@@ -235,6 +275,56 @@ export const useViewerStore = create<ViewerState>((set, get) => ({
   setSelectedElement: (el) => set({ selectedElement: el }),
   setHoveredStep: (stepName) => set({ hoveredStep: stepName }),
   setFocusedParam: (key) => set({ focusedParam: key }),
+
+  setAnimations: (clips) =>
+    set({
+      animations: clips,
+      activeAnimation: clips.length > 0 ? clips[0].name : null,
+      animActive: false,
+      animPlaying: false,
+      animTime: 0,
+      animSeekRequest: null,
+    }),
+  setActiveAnimation: (name) =>
+    set((s) => ({
+      activeAnimation: name,
+      animActive: true,
+      animTime: 0,
+      animSeekRequest: { time: 0, seq: (s.animSeekRequest?.seq ?? 0) + 1 },
+      animPoseSeq: s.animPoseSeq + 1,
+    })),
+  setAnimPlaying: (playing) =>
+    set((s) => ({
+      animActive: playing ? true : s.animActive,
+      animPlaying: playing,
+      animPoseSeq: playing ? s.animPoseSeq : s.animPoseSeq + 1,
+    })),
+  toggleAnimPlaying: () =>
+    set((s) => ({
+      animActive: true,
+      animPlaying: !s.animPlaying,
+      animPoseSeq: s.animPlaying ? s.animPoseSeq + 1 : s.animPoseSeq,
+    })),
+  setAnimTime: (time) => set({ animTime: time }),
+  seekAnimation: (time) =>
+    set((s) => ({
+      animActive: true,
+      animTime: time,
+      animSeekRequest: { time, seq: (s.animSeekRequest?.seq ?? 0) + 1 },
+      animPoseSeq: s.animPoseSeq + 1,
+    })),
+  resetAnimation: () =>
+    set((s) => ({
+      animActive: false,
+      animPlaying: false,
+      animTime: 0,
+      animSeekRequest: null,
+      animResetSeq: s.animResetSeq + 1,
+      animPoseSeq: s.animPoseSeq + 1,
+    })),
+  setAnimSpeed: (speed) => set({ animSpeed: speed }),
+  toggleAnimLoop: () => set((s) => ({ animLoop: !s.animLoop })),
+  bumpAnimPoseSeq: () => set((s) => ({ animPoseSeq: s.animPoseSeq + 1 })),
 
   setPickMode: (mode) => set({ pickMode: mode }),
   toggleEdges: () => set((s) => ({ showEdges: !s.showEdges })),

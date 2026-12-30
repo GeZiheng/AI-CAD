@@ -167,6 +167,11 @@ export interface ModelDetail {
   session_versions: VersionSummary[];
 }
 
+export interface AnimationClipInfo {
+  name: string;
+  duration: number;
+}
+
 export type PickedElement =
   | { kind: "face"; id: string }
   | { kind: "edge"; id: string };

@@ -162,6 +162,13 @@ export function CadViewport() {
   const sectionAxis = useViewerStore((s) => s.sectionAxis);
   const sectionRatio = useViewerStore((s) => s.sectionRatio);
   const cameraRequest = useViewerStore((s) => s.cameraRequest);
+  const animations = useViewerStore((s) => s.animations);
+  const activeAnimation = useViewerStore((s) => s.activeAnimation);
+  const animPlaying = useViewerStore((s) => s.animPlaying);
+  const animLoop = useViewerStore((s) => s.animLoop);
+  const animSeekRequest = useViewerStore((s) => s.animSeekRequest);
+  const animResetSeq = useViewerStore((s) => s.animResetSeq);
+  const animPoseSeq = useViewerStore((s) => s.animPoseSeq);
 
   const sceneRef = useRef<{
     renderer: THREE.WebGLRenderer;
@@ -169,16 +176,22 @@ export function CadViewport() {
     camera: THREE.PerspectiveCamera;
     controls: OrbitControls;
     modelRoot: THREE.Group;
-    displayEdgesRoot: THREE.Group;
-    pickEdgesRoot: THREE.Group;
     overlayRoot: THREE.Group;
     gridHelper: THREE.GridHelper;
     axesHelper: THREE.AxesHelper;
     clipPlane: THREE.Plane;
     faceMeshes: THREE.Mesh[];
     edgeLines: THREE.LineSegments[];
+    displayLines: THREE.LineSegments[];
     faceMap: Map<string, FaceSlice>;
     edgeMap: Map<string, EdgeSlice>;
+    mixer: THREE.AnimationMixer | null;
+    clips: THREE.AnimationClip[];
+    activeAction: THREE.AnimationAction | null;
+    restTransforms: Map<
+      THREE.Object3D,
+      { pos: THREE.Vector3; quat: THREE.Quaternion; scale: THREE.Vector3 }
+    >;
     bbox: THREE.Box3;
     fitCamera: (preset: CameraPreset) => void;
   } | null>(null);
@@ -245,11 +258,8 @@ export function CadViewport() {
     scene.add(axesHelper);
 
     const modelRoot = new THREE.Group();
-    const displayEdgesRoot = new THREE.Group();
-    const pickEdgesRoot = new THREE.Group();
-    pickEdgesRoot.visible = false; // Invisible to renderer; used for raycasting all edges
     const overlayRoot = new THREE.Group();
-    scene.add(modelRoot, displayEdgesRoot, pickEdgesRoot, overlayRoot);
+    scene.add(modelRoot, overlayRoot);
 
     const clipPlane = new THREE.Plane(new THREE.Vector3(0, -1, 0), 1e9);
     const bbox = new THREE.Box3();
@@ -288,16 +298,22 @@ export function CadViewport() {
       camera,
       controls,
       modelRoot,
-      displayEdgesRoot,
-      pickEdgesRoot,
       overlayRoot,
       gridHelper,
       axesHelper,
       clipPlane,
       faceMeshes: [] as THREE.Mesh[],
       edgeLines: [] as THREE.LineSegments[],
+      displayLines: [] as THREE.LineSegments[],
       faceMap: new Map<string, FaceSlice>(),
       edgeMap: new Map<string, EdgeSlice>(),
+      mixer: null as THREE.AnimationMixer | null,
+      clips: [] as THREE.AnimationClip[],
+      activeAction: null as THREE.AnimationAction | null,
+      restTransforms: new Map<
+        THREE.Object3D,
+        { pos: THREE.Vector3; quat: THREE.Quaternion; scale: THREE.Vector3 }
+      >(),
       bbox,
       fitCamera,
     };
@@ -407,8 +423,31 @@ export function CadViewport() {
     ro.observe(container);
 
     let animId = 0;
+    const clock = new THREE.Clock();
+    let lastTimeSync = 0;
     const animate = () => {
       animId = requestAnimationFrame(animate);
+      const dt = Math.min(clock.getDelta(), 0.05);
+      const st = useViewerStore.getState();
+
+      if (ctx.mixer && ctx.activeAction && st.animPlaying) {
+        if (!ctx.activeAction.isRunning()) {
+          ctx.activeAction.enabled = true;
+          ctx.activeAction.play();
+        }
+        ctx.activeAction.paused = false;
+        ctx.mixer.update(dt * st.animSpeed);
+        const clipDur = ctx.activeAction.getClip().duration;
+        const now = performance.now();
+        if (!st.animLoop && clipDur > 0 && ctx.activeAction.time >= clipDur - 1e-4) {
+          st.setAnimTime(clipDur);
+          st.setAnimPlaying(false);
+        } else if (now - lastTimeSync >= 50) {
+          lastTimeSync = now;
+          st.setAnimTime(clipDur > 0 ? ctx.activeAction.time % clipDur : ctx.activeAction.time);
+        }
+      }
+
       controls.update();
       renderer.render(scene, camera);
     };
@@ -455,23 +494,42 @@ export function CadViewport() {
       glbUrl,
       (gltf) => {
         if (cancelled) return;
+        if (ctx.mixer) {
+          ctx.mixer.stopAllAction();
+          ctx.mixer.uncacheRoot(ctx.mixer.getRoot());
+          ctx.mixer = null;
+        }
+        ctx.clips = [];
+        ctx.activeAction = null;
+
         clearGroup(ctx.modelRoot);
-        clearGroup(ctx.displayEdgesRoot);
-        clearGroup(ctx.pickEdgesRoot);
         clearGroup(ctx.overlayRoot);
         ctx.faceMeshes = [];
         ctx.edgeLines = [];
+        ctx.displayLines = [];
         ctx.faceMap.clear();
         ctx.edgeMap.clear();
+        ctx.restTransforms.clear();
 
-        const loadedMeshes: THREE.Object3D[] = [];
+        // Keep gltf.scene hierarchy intact so THREE.AnimationMixer drives both faces & edges
+        ctx.modelRoot.add(gltf.scene);
+
+        const loadedObjs: THREE.Object3D[] = [];
         gltf.scene.traverse((obj) => {
+          ctx.restTransforms.set(obj, {
+            pos: obj.position.clone(),
+            quat: obj.quaternion.clone(),
+            scale: obj.scale.clone(),
+          });
           if (obj instanceof THREE.Mesh || obj instanceof THREE.LineSegments) {
-            loadedMeshes.push(obj);
+            loadedObjs.push(obj);
           }
         });
 
-        for (const obj of loadedMeshes) {
+        const st = useViewerStore.getState();
+        const activePlanes = st.sectionAxis ? [ctx.clipPlane] : [];
+
+        for (const obj of loadedObjs) {
           const extras = (obj.userData?.ai_cad ?? {}) as AiCadExtras;
           if (obj instanceof THREE.Mesh && extras.kind === "part_faces") {
             const origMat = obj.material as THREE.MeshStandardMaterial;
@@ -484,32 +542,31 @@ export function CadViewport() {
               polygonOffset: true,
               polygonOffsetFactor: 1,
               polygonOffsetUnits: 1,
+              clippingPlanes: activePlanes,
             });
-            const mesh = new THREE.Mesh(obj.geometry.clone(), mat);
-            mesh.name = obj.name;
-            mesh.userData = { ...obj.userData };
-            ctx.modelRoot.add(mesh);
-            ctx.faceMeshes.push(mesh);
+            obj.material = mat;
+            if (Array.isArray(origMat)) origMat.forEach((m) => m.dispose());
+            else origMat?.dispose();
+            ctx.faceMeshes.push(obj);
 
             for (const [ord, firstIndex, indexCount] of extras.face_ranges || []) {
               const id = `F${ord}`;
-              ctx.faceMap.set(id, { id, ordinal: ord, mesh, firstIndex, indexCount });
+              ctx.faceMap.set(id, { id, ordinal: ord, mesh: obj, firstIndex, indexCount });
             }
           } else if (obj instanceof THREE.LineSegments && extras.kind === "part_edges") {
-            const pickLine = new THREE.LineSegments(
-              obj.geometry.clone(),
-              new THREE.LineBasicMaterial({ color: 0x000000 })
-            );
-            pickLine.userData = { ...obj.userData };
-            ctx.pickEdgesRoot.add(pickLine);
-            ctx.edgeLines.push(pickLine);
+            const origMat = obj.material;
+            // Invisible to WebGLRenderer while keeping object.visible=true for Raycaster picking
+            obj.material = new THREE.LineBasicMaterial({ visible: false });
+            if (Array.isArray(origMat)) origMat.forEach((m) => m.dispose());
+            else origMat?.dispose();
+            ctx.edgeLines.push(obj);
 
             for (const [ord, firstVertex, vertexCount, edgeClass] of extras.edge_ranges || []) {
               const id = `E${ord}`;
               ctx.edgeMap.set(id, {
                 id,
                 ordinal: ord,
-                line: pickLine,
+                line: obj,
                 firstVertex,
                 vertexCount,
                 edgeClass,
@@ -523,9 +580,13 @@ export function CadViewport() {
                 color: 0x18181b,
                 transparent: true,
                 opacity: 0.85,
+                clippingPlanes: activePlanes,
               })
             );
-            ctx.displayEdgesRoot.add(displayLine);
+            displayLine.name = `${obj.name}__display`;
+            displayLine.visible = st.showEdges;
+            (obj.parent ?? ctx.modelRoot).add(displayLine);
+            ctx.displayLines.push(displayLine);
           }
         }
 
@@ -539,6 +600,21 @@ export function CadViewport() {
         ctx.axesHelper.scale.setScalar(Math.max(maxDim * 0.015, 0.5));
 
         ctx.fitCamera("iso");
+
+        if (gltf.animations && gltf.animations.length > 0) {
+          ctx.mixer = new THREE.AnimationMixer(gltf.scene);
+          ctx.clips = gltf.animations;
+          useViewerStore
+            .getState()
+            .setAnimations(
+              gltf.animations.map((c) => ({
+                name: c.name || "animation",
+                duration: c.duration,
+              }))
+            );
+        } else {
+          useViewerStore.getState().setAnimations([]);
+        }
       },
       undefined,
       (err) => {
@@ -553,13 +629,70 @@ export function CadViewport() {
     };
   }, [glbUrl]);
 
+  // Bind active glTF animation clip & loop mode (preserving as-built static pose until played)
+  useEffect(() => {
+    const ctx = sceneRef.current;
+    if (!ctx || !ctx.mixer || !activeAnimation) return;
+    const clip = ctx.clips.find((c) => (c.name || "animation") === activeAnimation);
+    if (!clip) return;
+
+    const prevTime =
+      ctx.activeAction && ctx.activeAction.getClip() === clip ? ctx.activeAction.time : 0;
+    ctx.mixer.stopAllAction();
+    const action = ctx.mixer.clipAction(clip);
+    action.setLoop(animLoop ? THREE.LoopRepeat : THREE.LoopOnce, Infinity);
+    action.clampWhenFinished = true;
+    action.reset();
+    action.time = Math.min(prevTime, clip.duration);
+    ctx.activeAction = action;
+    if (useViewerStore.getState().animActive) {
+      action.play();
+      ctx.mixer.update(0);
+    }
+  }, [animations, activeAnimation, animLoop]);
+
+  // Handle explicit scrub / seek requests
+  useEffect(() => {
+    const ctx = sceneRef.current;
+    if (!ctx || !ctx.mixer || !ctx.activeAction || !animSeekRequest) return;
+    const dur = ctx.activeAction.getClip().duration;
+    ctx.activeAction.enabled = true;
+    ctx.activeAction.play();
+    ctx.activeAction.paused = false;
+    ctx.activeAction.time = THREE.MathUtils.clamp(animSeekRequest.time, 0, dur);
+    ctx.mixer.update(0);
+  }, [animSeekRequest]);
+
+  // Restore exact as-built static rest pose when user resets animation
+  useEffect(() => {
+    if (animResetSeq === 0) return;
+    const ctx = sceneRef.current;
+    if (!ctx) return;
+    if (ctx.mixer) {
+      ctx.mixer.stopAllAction();
+    }
+    if (ctx.activeAction) {
+      ctx.activeAction.reset();
+      ctx.activeAction.stop();
+    }
+    for (const [obj, rest] of ctx.restTransforms.entries()) {
+      obj.position.copy(rest.pos);
+      obj.quaternion.copy(rest.quat);
+      obj.scale.copy(rest.scale);
+      obj.updateMatrix();
+    }
+    ctx.modelRoot.updateMatrixWorld(true);
+  }, [animResetSeq]);
+
   // Update theme, grid, edges visibility
   useEffect(() => {
     const ctx = sceneRef.current;
     if (!ctx) return;
     ctx.scene.background = new THREE.Color(theme === "dark" ? "#09090b" : "#f4f5f7");
     ctx.gridHelper.visible = showGrid;
-    ctx.displayEdgesRoot.visible = showEdges;
+    for (const line of ctx.displayLines) {
+      line.visible = showEdges;
+    }
   }, [theme, showGrid, showEdges]);
 
   // Update section clipping plane
@@ -589,13 +722,11 @@ export function CadViewport() {
       mat.clippingPlanes = planes;
       mat.needsUpdate = true;
     }
-    ctx.displayEdgesRoot.traverse((obj) => {
-      if (obj instanceof THREE.LineSegments) {
-        const mat = obj.material as THREE.LineBasicMaterial;
-        mat.clippingPlanes = planes;
-        mat.needsUpdate = true;
-      }
-    });
+    for (const line of ctx.displayLines) {
+      const mat = line.material as THREE.LineBasicMaterial;
+      mat.clippingPlanes = planes;
+      mat.needsUpdate = true;
+    }
   }, [sectionAxis, sectionRatio, glbUrl]);
 
   // Handle camera preset requests
@@ -609,6 +740,8 @@ export function CadViewport() {
     const ctx = sceneRef.current;
     if (!ctx) return;
 
+    ctx.overlayRoot.visible = !animPlaying;
+
     while (ctx.overlayRoot.children.length > 0) {
       const ch = ctx.overlayRoot.children[0];
       ctx.overlayRoot.remove(ch);
@@ -617,6 +750,8 @@ export function CadViewport() {
         (ch.material as THREE.Material)?.dispose();
       }
     }
+
+    if (animPlaying) return;
 
     const activePlanes = sectionAxis ? [ctx.clipPlane] : [];
 
@@ -712,7 +847,7 @@ export function CadViewport() {
         }
       }
     }
-  }, [hoveredElement, selectedElement, hoveredStep, topology, sectionAxis, sectionRatio]);
+  }, [hoveredElement, selectedElement, hoveredStep, topology, sectionAxis, sectionRatio, animPlaying, animPoseSeq]);
 
   return <div ref={containerRef} className="w-full h-full relative select-none" />;
 }

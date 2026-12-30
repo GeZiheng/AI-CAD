@@ -80,3 +80,49 @@ Always record assumed clearances explicitly in your `Assumptions` list!
 1. **Tag after boolean / fillet operations**: Boolean ops (`+`, `-`, `&`) return a new `Solid` without copying `.label` / `.color` / `.material`. Call `ch.tag_part(...)` after finishing a part's features (note: `ch.safe_fillet` and `ch.safe_chamfer` do preserve metadata).
 2. **Never mutate a shared child instance**: If placing multiple identical parts (e.g., 8 bearing balls or 4 bolts), construct/move each occurrence cleanly (`bd.Pos(x, y, z) * ball` and tag each or let the inspector deduplicate sibling paths as `ball`, `ball#2`, ...).
 3. **Inspect with section views**: For concentric or enclosed assemblies (bearings, housings with internal gears/shafts), call `render_views(..., views=["iso", "front", "section_y", "section_x"])` so internal clearances and seating are visually verified.
+4. **Preserve explicit functional RGB colors with materials**: Built-in string material names (e.g. `"alu_g6061_t6"`) may override visual appearance in some downstream viewers; when strict functional color-coding is required (e.g. gray/blue/silver/orange/black), pass a custom `(name, density_kg_m3)` tuple such as `material=("Aluminum_6061_T6", 2700.0)` alongside `color="#2563EB"`.
+
+## 5. Real-Time Mechanism Animation (`ch.attach_animation`)
+
+Whenever an assembly contains **real moving mechanisms** (leadscrews, linear slides, linkages, hinges, grippers, gears, cranks, etc.), attach a kinematic motion clip in `build_part(params)` using **`ch.attach_animation(...)`**. The exporter writes standard glTF 2.0 pivot-node hierarchies and `animations` channels into `model.glb`, so both the solid faces and B-Rep feature edges animate smoothly at 60fps in the local 3D viewer (including live X/Y/Z section clipping) and in any standard glTF viewer.
+
+### API & Track Schema
+
+```python
+ch.attach_animation(
+    assembly,
+    name="motion_cycle",       # clip name shown in the 3D viewer playback bar
+    duration=6.0,              # total duration in seconds (optional; defaults to max(times))
+    tracks=[
+        {
+            "target": "leadscrew",                 # leaf part label (str) or list[str]
+            "times": [0.0, 3.0, 6.0],              # monotonic timestamps >= 0 (seconds)
+            "pivot": [0.0, 0.0, 0.0],              # world pivot at as-built pose (mm)
+            "axis": [0.0, 0.0, 1.0],               # world rotation axis (auto-normalized)
+            "angles_deg": [0.0, 1080.0, 0.0],      # cumulative delta angles (deg); >60° auto-subdivided
+        },
+        {
+            "target": ["slider", "pin_slider_1"],  # multiple rigid sibling parts can share one track
+            "times": [0.0, 3.0, 6.0],
+            "translations": [[0, 0, -9.0], [0, 0, 9.0], [0, 0, -9.0]],  # delta [dx, dy, dz] (mm)
+        },
+        {
+            "target": "distal_phalanx_1",
+            "times": times,
+            "pivot": [b0_x, b0_y, b0_z],           # moving hinge's as-built world position
+            "axis": [ax, ay, az],                  # right-hand rotation axis
+            "translations": [[bx - b0_x, by - b0_y, bz - b0_z], ...],  # hinge travel delta
+            "angles_deg": [gamma_deg - gamma0_deg, ...],               # net world rotation delta
+        },
+    ],
+)
+```
+
+### Mandatory Kinematic Rules (Prevent Drift & Backwards Spin)
+
+1. **All transforms are deltas from the as-built pose**: At the as-built state (`s = s0`), `translation = [0, 0, 0]` and `angle_deg = 0.0`. Every moving part (including pins and pads rigidly riding on a link) must be included in a track; stationary frame parts need no track.
+2. **Moving hinges use `pivot = P(s0)` + `translations = P(s) - P(s0)` + net world `angles_deg`**: For any part whose pivot moves in space (e.g. a coupler link or distal phalanx riding on a knuckle), set `pivot` to that hinge's world coordinates at `s0`, `translations` to the hinge's world displacement `P(s) - P(s0)`, and `angles_deg` to the part's net world rotation delta around `axis`.
+3. **Verify right-hand rotation sign**: A positive `angle_deg` rotates counterclockwise when looking from `+axis` toward the origin (`axis × v` gives the `+90°` direction). Never guess the sign—check `axis × radial_or_axial_vector` explicitly.
+4. **Closed-loop linkages require dense sampling**: For nonlinear closed-loop mechanisms (four-bar, slider-crank, adaptive fingers), solve exact kinematics at 24–48 smooth cosine-eased samples across a full closed → open → closed cycle (with brief holds at extremes) so all shared hinge pins remain concentric (`< 1e-3 mm`) throughout the cycle.
+5. **Parametric linkage**: Always compute tracks inside `build_part(params)` from `params` (e.g. looping over `n_fingers` or reading `slider_stroke`), so 0-Token `recalculate_params` automatically regenerates matching animations for every new variant.
+6. **Multi-turn rotations**: Pass true cumulative angles (e.g., `3240.0°` for 9 leadscrew turns); `attach_animation` automatically subdivides steps `> 60°` and sign-aligns quaternions so glTF SLERP never reverses direction.
